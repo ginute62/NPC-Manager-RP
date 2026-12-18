@@ -1,18 +1,19 @@
-using System;
 using System.Collections.Generic;
+using System.Collections;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using BepInEx;
+using System;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using BepInEx;
 using HarmonyLib;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Newtonsoft.Json;
 using Norsemen;
 using UnityEngine;
-using System.Collections;
+
 namespace NorsemanNpcRp
 {
     [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
@@ -1363,6 +1364,11 @@ namespace NorsemanNpcRp
                     zdo.Set(RoleKey, npc.role ?? "");
                     if (npc.livingNorsemen != null)
                         zdo.Set(ProfessionKey, npc.livingNorsemen.profession ?? "");
+                    // PNJ plus resistants : PV boostes (x3) et fuite seulement sous 10 % de PV.
+                    float boostedHp = 50f * 3f;
+                    zdo.Set("max_health", boostedHp);
+                    if (zdo.GetFloat("health", 50f) < boostedHp)
+                        zdo.Set("health", boostedHp);
                     ApplyLivingNorsemenZdoData(zdo, npc);
                     ApplyEquipment(viking, npc);
                     ApplyStaticBehavior(viking, zdo, npc);
@@ -1378,6 +1384,17 @@ namespace NorsemanNpcRp
                 // m_faction is a local field (not synced by ZDO): every client must set it.
                 ApplyFaction(viking, npc);
                 ApplyGuardBehaviour(viking, npc);
+                // Seuil de fuite : 10 % de PV (au lieu de 20 %).
+                try
+                {
+                    Component vai = viking.GetComponent("VikingAI");
+                    if (vai != null)
+                    {
+                        FieldInfo f = vai.GetType().GetField("m_fleeIfLowHealth");
+                        if (f != null) f.SetValue(vai, 0.1f);
+                    }
+                }
+                catch { }
                 // Dialogue: the RP database is the single source of truth (NpcTalk).
                 // Nothing is injected into the Norsemen prefab anymore; conversations
                 // are resolved on interaction via NpcTalk.VikingInteractPrefix.
@@ -10291,6 +10308,1503 @@ namespace NorsemanNpcRp
             else ZLog.Log(line);
             SentZdos = 0;
             SentBytes = 0;
+        }
+    }
+
+    /// <summary>
+    /// Comportement ambiant des PNJ RP.
+    ///
+    /// Trois manques corrigés ici :
+    ///   1) la plupart des PNJ restaient figés sur leur point de spawn ("troncs") :
+    ///      l'errance native de Norsemen passe par BaseAI.MoveTo -> FindPath, et le
+    ///      navmesh ne couvre pas les plateformes baties par le joueur dans les
+    ///      villes -> MoveTo echoue -> StopMoving -> le PNJ ne bouge plus jamais.
+    ///      On pilote donc une marche locale (quelques metres autour du spawn),
+    ///      uniquement quand le PNJ est vraiment inactif, pour ne pas entrer en
+    ///      conflit avec le travail ou la patrouille de LivingNorsemen.
+    ///   2) aucun PNJ ne se tournait vers le joueur quand on lui parlait.
+    ///   3) les PNJ neAGNent pas les escaliers des villes : l'agent de navigation
+    ///      grimpe de ~0,3 m, une marche le bloque. On rejoue alors le composant
+    ///      AutoJumpLedge (absent des villes) via Character.OnAutoJump.
+    ///
+    /// Point d'accroche : le jeu execute l'IA des creatures via
+    /// MonoUpdaters.FixedUpdate -> MonoUpdatersExtra.UpdateAI -> IUpdateAI.UpdateAI.
+    /// Norsemen implemente cette interface via Norsemen.VikingAI.UpdateAI(float).
+    /// On patche cette methode (postfix) : on pilote le PNJ juste apres que son
+    /// IA ait fini, donc notre direction de deplacement n'est pas ecrasee.
+    /// </summary>
+    internal static class RpNpcAmbient
+    {
+        // ------------------------------------------------------------------ reglages
+        internal static bool Enabled = true;
+        internal static float WanderRadius = 6.5f;      // rayon d'errance autour du spawn
+        internal static float PlayerRange = 45f;        // distance joueur max pour animer un PNJ
+        internal static float FaceSeconds = 2.5f;       // duree du facing vers le joueur
+        internal static float WalkScale = 0.55f;        // vitesse de marche (fraction de la vitesse max)
+        internal static float EscortScale = 0.95f;      // vitesse de marche en escorte
+        internal static float FleeScale = 1.15f;        // vitesse de fuite
+        internal static float FleeDistance = 9f;        // distance de fuite (m)
+        internal static float ArriveDistance = 1.4f;    // distance d'arrivee
+        internal static float IdleMin = 3.5f;           // temps d'attente avant le prochain deplacement
+        internal static float IdleMax = 9f;
+        internal static float TakeOverDelay = 1.2f;     // temps d'inactivite avant de prendre la main
+        internal static float StuckDelay = 2.0f;        // temps de blocage avant de reprendre la main
+        internal static float GiveUpTime = 8f;          // abandon d'une cible de marche trop longue
+        internal static float StairMin = 0.25f;         // hauteur de marche franchissable
+        internal static float StairMax = 1.7f;
+        internal static float StairUpVel = 4.6f;        // vitesse verticale du saut (AutoJumpLedge)
+        internal static float StairForwardVel = 1.7f;   // vitesse horizontale du saut
+        internal static float StepDownUpVel = 3.8f;     // petit saut vers l'avant pour descendre une marche
+        internal static float StepDownForwardVel = 1.5f;
+        internal static bool Verbose = false;
+
+        private static int _solidMask = -1;
+        private static readonly Dictionary<BaseAI, Entry> ByAi = new Dictionary<BaseAI, Entry>();
+        private static Type _livingType;
+        private static PropertyInfo _livingCommand;
+        private static PropertyInfo _livingPatrol;
+        private static PropertyInfo _livingHome;
+        private static PropertyInfo _livingWork;
+        private static bool _livingChecked;
+
+        // ------------------------------------------------------------------ diagnostics
+        private static float _nextReport;
+
+        // ------------------------------------------------------------------ etat d'un PNJ
+        private sealed class Entry
+        {
+            public BaseAI ai;
+            public Character character;
+            public ZNetView view;
+            public string id;
+            public Vector3 anchor;          // point de spawn (ancre de l'errance)
+            public bool isStatic;
+            public Vector3 target;
+            public bool hasTarget;
+            public float nextDecision;
+            public float nextCheck;
+            public float lastCheck;
+            public float idleFor;           // temps sans mouvement reel
+            public bool driving;            // nous pilotons le PNJ (on ecrase m_moveDir)
+            public float driveSince;        // depuis quand on pilote
+            public Vector3 faceTarget;
+            public float faceUntil;
+            public float stuckFor;
+            public float ignoreLivingUntil;  // apres un echec, on errre au lieu de retenter la meme cible
+            public Vector3 lastPos;
+            public float detourUntil;
+            public float detourAngle;
+            public Player escort;
+            public object living;          // composant LivingNorsemen (reflexion)
+            public bool livingChecked;
+            public float fleeUntil;         // fuite apres agression
+            public Vector3 fleeFrom;
+        }
+
+        // ------------------------------------------------------------------ API publique
+        /// <summary>Enregistre un PNJ RP (appele par ApplyToViking).</summary>
+        internal static void Register(Viking viking, ManagerNPCRP.NpcDefinition npc)
+        {
+            if (viking == null || npc == null) return;
+            try
+            {
+                BaseAI ai = viking.GetComponent<BaseAI>();
+                if (ai == null) return;
+                if (ByAi.ContainsKey(ai)) return;
+                ZNetView view = viking.GetComponent<ZNetView>();
+                if (view == null) return;
+
+                ManagerNPCRP.SpawnPosition spawn = npc.locations != null ? npc.locations.spawn : null;
+                Entry e = new Entry
+                {
+                    ai = ai,
+                    character = viking,
+                    view = view,
+                    id = npc.identity != null ? npc.identity.name : "",
+                    isStatic = npc.behavior != null && npc.behavior.isStatic,
+                };
+                e.anchor = spawn != null && spawn.enabled
+                    ? new Vector3(spawn.x, spawn.y, spawn.z)
+                    : viking.transform.position;
+                // la position reelle prime : le plugin peut avoir deplace le PNJ
+                // (relocalisation sur un sol valide) apres le spawn de la base.
+                if (viking.transform.position.sqrMagnitude > 1f)
+                    e.anchor = viking.transform.position;
+                e.lastPos = viking.transform.position;
+                e.lastCheck = Time.time;
+                ByAi[ai] = e;
+                Report();
+            }
+            catch (Exception ex)
+            {
+                ManagerNPCRP.Instance?.Log.LogWarning("[RpNpcAmbient] register failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>Oriente le PNJ vers un point du monde (conversation).</summary>
+        internal static void FaceTowards(Viking viking, Vector3 worldPos, float seconds)
+        {
+            if (viking == null) return;
+            // effet immediat : meme si le PNJ n'est pas encore enregistre,
+            // on veut qu'il tourne la tete vers le joueur tout de suite.
+            Vector3 d = worldPos - viking.transform.position;
+            d.y = 0f;
+            if (d.sqrMagnitude < 0.09f) return;
+            viking.SetLookDir(d.normalized);
+
+            BaseAI ai = viking.GetComponent<BaseAI>();
+            if (ai == null) return;
+            Entry e;
+            if (!ByAi.TryGetValue(ai, out e)) return;
+            e.faceTarget = worldPos;
+            e.faceUntil = Time.time + (seconds <= 0f ? FaceSeconds : seconds);
+        }
+
+        /// <summary>Oriente le PNJ vers un joueur (conversation).</summary>
+        internal static void FacePlayer(Viking viking, Player player, float seconds)
+        {
+            if (viking == null || player == null) return;
+            FaceTowards(viking, player.transform.position, seconds);
+        }
+
+        /// <summary>
+        /// Reaction de panique apres une agression : le PNJ s'eloigne de l'agresseur
+        /// (il ne se bat pas, il fuit : les PNJ RP restent "apprivoisables").
+        /// </summary>
+        internal static void Flee(Viking viking, Vector3 from, float seconds)
+        {
+            if (viking == null) return;
+            BaseAI ai = viking.GetComponent<BaseAI>();
+            if (ai == null) return;
+            Entry e;
+            if (!ByAi.TryGetValue(ai, out e)) return;
+            e.fleeFrom = from;
+            e.fleeUntil = Time.time + (seconds <= 0f ? 6f : seconds);
+        }
+
+        /// <summary>Met le PNJ en mode escorte (suit le joueur) ou l'enleve.</summary>
+        internal static void SetEscort(Viking viking, Player player)
+        {
+            if (viking == null) return;
+            BaseAI ai = viking.GetComponent<BaseAI>();
+            if (ai == null) return;
+            Entry e;
+            if (!ByAi.TryGetValue(ai, out e)) return;
+            e.escort = player;
+            if (player != null)
+            {
+                e.driving = false;
+                e.idleFor = 0f;
+                e.stuckFor = 0f;
+                e.faceUntil = Time.time + FaceSeconds;
+                e.faceTarget = player.transform.position;
+            }
+        }
+
+        // ------------------------------------------------------------------ installation
+        internal static void Apply(Harmony harmony, ConfigFile config)
+        {
+            try
+            {
+                if (config != null)
+                {
+                    Enabled = config.Bind("Ambient", "Enabled", true,
+                        "Ambient behaviour of the RP NPCs (small wander around their spawn point, facing the player when spoken to, stairs).").Value;
+                    WanderRadius = config.Bind("Ambient", "WanderRadius", 6.5f,
+                        "Radius (m) of the small wander around the NPC spawn point.").Value;
+                    PlayerRange = config.Bind("Ambient", "PlayerRange", 45f,
+                        "Maximum distance (m) to a player for an NPC to keep moving.").Value;
+                    FaceSeconds = config.Bind("Ambient", "FaceSeconds", 2.5f,
+                        "How long (s) the NPC keeps facing the player after a conversation.").Value;
+                    StairUpVel = config.Bind("Ambient", "StairUpVel", 4.6f,
+                        "Vertical speed of the automatic step-up used on stairs.").Value;
+                    StairForwardVel = config.Bind("Ambient", "StairForwardVel", 1.7f,
+                        "Forward speed of the automatic step-up used on stairs.").Value;
+                    StepDownUpVel = config.Bind("Ambient", "StepDownUpVel", 3.8f,
+                        "Vertical speed of the small hop used to go down a stair.").Value;
+                    StepDownForwardVel = config.Bind("Ambient", "StepDownForwardVel", 1.5f,
+                        "Forward speed of the small hop used to go down a stair.").Value;
+                }
+
+                // 1) point d'accroche ideal : l'IA de Norsemen elle-meme.
+                MethodInfo updateAi = AccessTools.Method(typeof(VikingAI), "UpdateAI", new[] { typeof(float) });
+                if (updateAi != null)
+                {
+                    harmony.Patch(updateAi, postfix: new HarmonyMethod(typeof(RpNpcAmbient), nameof(PostfixVikingAI)));
+                    ManagerNPCRP.Instance?.Log.LogInfo(
+                        "[RpNpcAmbient] patch sur VikingAI.UpdateAI : ambiance active (errance, facing, escaliers).");
+                    LogSettings();
+                    return;
+                }
+
+                // 2) secours : le distributeur d'IA du jeu (tourne une fois par frame).
+                Type updaters = AccessTools.TypeByName("MonoUpdaters");
+                MethodInfo fixedUpdate = updaters != null
+                    ? AccessTools.Method(updaters, "FixedUpdate")
+                    : null;
+                if (fixedUpdate != null)
+                {
+                    harmony.Patch(fixedUpdate, postfix: new HarmonyMethod(typeof(RpNpcAmbient), nameof(PostfixGlobal)));
+                    ManagerNPCRP.Instance?.Log.LogInfo(
+                        "[RpNpcAmbient] patch sur MonoUpdaters.FixedUpdate : ambiance active.");
+                    return;
+                }
+
+                // 3) dernier recours : la methode d'IA de la classe de base du jeu.
+                MethodInfo baseAi = AccessTools.Method(typeof(BaseAI), "UpdateAI", new[] { typeof(float) });
+                if (baseAi != null)
+                {
+                    harmony.Patch(baseAi, postfix: new HarmonyMethod(typeof(RpNpcAmbient), nameof(PostfixBaseAI)));
+                    ManagerNPCRP.Instance?.Log.LogInfo(
+                        "[RpNpcAmbient] patch sur BaseAI.UpdateAI : ambiance active.");
+                    return;
+                }
+
+                ManagerNPCRP.Instance?.Log.LogWarning(
+                    "[RpNpcAmbient] aucun point d'accroche pour l'IA trouve : ambiance des PNJ desactivee.");
+            }
+            catch (Exception ex)
+            {
+                ManagerNPCRP.Instance?.Log.LogError("[RpNpcAmbient] apply failed: " + ex);
+            }
+        }
+
+        // ------------------------------------------------------------------ ticks Harmony
+        private static void PostfixVikingAI(VikingAI __instance)
+        {
+            if (__instance == null) return;
+            Entry e;
+            if (!ByAi.TryGetValue(__instance, out e)) return;
+            Drive(e, Time.fixedDeltaTime);
+        }
+
+        private static void PostfixBaseAI(BaseAI __instance)
+        {
+            if (__instance == null) return;
+            Entry e;
+            if (!ByAi.TryGetValue(__instance, out e)) return;
+            Drive(e, Time.fixedDeltaTime);
+        }
+
+        private static void PostfixGlobal()
+        {
+            if (ByAi.Count == 0) return;
+            float dt = Time.fixedDeltaTime;
+            foreach (KeyValuePair<BaseAI, Entry> kv in ByAi)
+                Drive(kv.Value, dt);
+        }
+
+        // ------------------------------------------------------------------ boucle de conduite
+        private static void Drive(Entry e, float dt)
+        {
+            if (!Enabled) return;
+            Character ch = e.character;
+            if (ch == null) return;
+            ZNetView view = e.view;
+            if (view == null) return;
+            if (!view.IsValid())
+            {
+                ByAi.Remove(e.ai);
+                return;
+            }
+            if (!view.IsOwner()) return;
+            if (ch.IsDead()) return;
+
+            // un PNJ en riposte (RpNpcCombat) : le combat pilote le deplacement.
+            Viking vk = ch as Viking;
+            if (vk != null && RpNpcCombat.IsProvoked(vk))
+            {
+                if (e.driving) { e.driving = false; e.hasTarget = false; }
+                e.fleeUntil = 0f;
+                e.stuckFor = 0f;
+                e.nextDecision = Time.time + 2f;
+                return;
+            }
+
+            // facing : prioritaire, le PNJ regarde le joueur pendant la conversation
+            if (Time.time < e.faceUntil)
+            {
+                ApplyFacing(e);
+                if (!e.driving) return;
+            }
+
+            // escorte : le PNJ doit suivre le joueur, meme si le navmesh n'a pas de chemin
+            if (e.escort != null)
+            {
+                DriveEscort(e, dt);
+                return;
+            }
+
+            // fuite apres agression : le PNJ s'eloigne de l'agresseur
+            if (Time.time < e.fleeUntil)
+            {
+                DriveFlee(e, dt);
+                return;
+            }
+
+            if (e.driving)
+            {
+                DriveTo(e, e.target, dt, WalkScale);
+                return;
+            }
+
+            float now = Time.time;
+            if (now < e.nextCheck) return;
+            float elapsed = now - e.lastCheck;
+            if (elapsed <= 0f) elapsed = 0.25f;
+            e.lastCheck = now;
+            e.nextCheck = now + 0.25f;
+
+            Vector3 pos = ch.transform.position;
+            bool moved = (pos - e.lastPos).sqrMagnitude > 0.0004f;   // ~2 cm
+
+            if (moved)
+            {
+                // l'IA native conduit le PNJ : il avance, il n'est donc pas bloque.
+                // (WatchStuck compare la position a lastPos : l'appeler ici verrait un
+                //  deplacement nul et ferait croire a un blocage.)
+                e.idleFor = 0f;
+                e.lastPos = pos;
+                e.stuckFor = 0f;
+                Report();
+                return;
+            }
+
+            // immobile
+            e.idleFor += elapsed;
+            // si le PNJ a ete deplace (relocalisation), on recale l'ancre d'errance
+            Vector3 anchorDelta = pos - e.anchor;
+            anchorDelta.y = 0f;
+            if (anchorDelta.sqrMagnitude > 625f) e.anchor = pos;
+            if (!PlayerNear(e)) { Report(); return; }   // pas de joueur nearby : on econisifie
+            if (e.isStatic) { Report(); return; }
+            if (e.ai != null && e.ai.IsAlerted()) { Report(); return; }
+
+            // LivingNorsemen pilote deja le PNJ (travail, patrouille, retour) :
+            // on ne s'interpose que si la destination est connue et que le PNJ
+            // n'arrive pas a y aller (escalier, plate-forme sans navmesh).
+            Vector3 livingTarget;
+            if (Time.time > e.ignoreLivingUntil && TryGetLivingTarget(e, out livingTarget))
+            {
+                e.stuckFor += elapsed;
+                if (e.stuckFor >= StuckDelay)
+                {
+                    e.driving = true;
+                    e.driveSince = Time.time;
+                    e.target = livingTarget;
+                    e.stuckFor = 0f;
+                }
+                Report();
+                return;
+            }
+
+            if (e.idleFor < TakeOverDelay) { Report(); return; }
+            if (now < e.nextDecision) { Report(); return; }
+
+            // le PNJ est fige : on lui donne une petite routine autour de son spawn
+            e.hasTarget = true;
+            e.target = PickWanderTarget(e);
+            e.driving = true;
+            e.driveSince = Time.time;
+            e.idleFor = 0f;
+            e.stuckFor = 0f;
+            e.nextDecision = now + 2.5f;
+            Report();
+        }
+
+        /// <summary>Pilote le PNJ vers une cible (appele a chaque tick de l'IA).</summary>
+        private static void DriveTo(Entry e, Vector3 target, float dt, float speedScale)
+        {
+            Character ch = e.character;
+            if (ch == null) return;
+            Vector3 pos = ch.transform.position;
+            Vector3 to = target - pos;
+            to.y = 0f;
+            float d = to.magnitude;
+            if (d < ArriveDistance)
+            {
+                StopDriving(e);
+                return;
+            }
+            if (Time.time - e.driveSince > GiveUpTime)
+            {
+                // la cible est hors d'atteinte (mur, vide, autre niveau) :
+                // on cesse de la retenter et on laisse le PNJ errer un moment.
+                StopDriving(e);
+                e.ignoreLivingUntil = Time.time + 15f;
+                e.nextDecision = Time.time + 1.5f;
+                return;
+            }
+            Vector3 dir = to / d;
+            if (!SafeGround(pos, dir))
+            {
+                // bord de falaise : on renonce et on repartira plus tard
+                StopDriving(e);
+                e.nextDecision = Time.time + 1.5f;
+                return;
+            }
+            ch.SetMoveDir(dir * speedScale);
+            ch.SetLookDir(dir);
+            WatchStuck(e, pos, dt, ch.GetMoveDir());
+        }
+
+        /// <summary>Fuite : le PNJ s'eloigne de l'agresseur.</summary>
+        private static void DriveFlee(Entry e, float dt)
+        {
+            Character ch = e.character;
+            if (ch == null) return;
+            Vector3 pos = ch.transform.position;
+            Vector3 away = pos - e.fleeFrom;
+            away.y = 0f;
+            if (away.sqrMagnitude < 0.04f)
+                away = new Vector3(UnityEngine.Random.value - 0.5f, 0f, UnityEngine.Random.value - 0.5f);
+            away.Normalize();
+            Vector3 target = pos + away * FleeDistance;
+            e.driving = true;
+            e.driveSince = Time.time;      // la fuite dure le temps de fleeUntil
+            e.target = target;
+            DriveTo(e, target, dt, FleeScale);
+        }
+
+        private static void StopDriving(Entry e)
+        {
+            e.driving = false;
+            e.hasTarget = false;
+            e.nextDecision = Time.time + UnityEngine.Random.Range(IdleMin, IdleMax);
+            if (e.character != null) e.character.SetMoveDir(Vector3.zero);
+        }
+
+        /// <summary>Escorte : le PNJ suit le joueur, y compris s'il n'y a pas de chemin.</summary>
+        private static void DriveEscort(Entry e, float dt)
+        {
+            Player p = e.escort;
+            Character ch = e.character;
+            if (ch == null) return;
+            if (p == null || p.IsDead())
+            {
+                e.escort = null;
+                e.driving = false;
+                return;
+            }
+            Vector3 pos = ch.transform.position;
+            Vector3 to = p.transform.position - pos;
+            to.y = 0f;
+            float d = to.magnitude;
+            Vector3 dir = d > 0.001f ? to / d : Vector3.zero;
+
+            if (d < 2.4f)
+            {
+                // a cote du joueur : on s'arrete mais on le regarde
+                ch.SetMoveDir(Vector3.zero);
+                ch.SetLookDir(dir);
+                e.faceTarget = p.transform.position;
+                e.faceUntil = Time.time + 0.5f;
+                e.stuckFor = 0f;
+                e.lastPos = pos;
+                return;
+            }
+
+            // Le follow natif (Norsemen) passe par le navmesh : il marche quand il a
+            // un chemin. On le laisse faire, et on ne prend la main que s'il
+            // n'avance plus (escalier, base du joueur, passage bloque).
+            if ((pos - e.lastPos).sqrMagnitude > 0.0016f)
+            {
+                e.lastPos = pos;
+                e.stuckFor = 0f;
+                ch.SetLookDir(dir);
+                return;
+            }
+            e.stuckFor += dt;
+            if (e.stuckFor < 0.6f) return;
+
+            // aucun chemin (escalier, base du joueur...) : on prend la main en direct
+            Vector3 steer = dir;
+            if (Time.time < e.detourUntil)
+            {
+                steer = Quaternion.Euler(0f, e.detourAngle, 0f) * dir;
+            }
+            ch.SetMoveDir(steer * EscortScale);
+            ch.SetLookDir(steer);
+            WatchStuck(e, pos, dt, steer);
+        }
+
+        // ------------------------------------------------------------------ outils
+        private static void ApplyFacing(Entry e)
+        {
+            Character ch = e.character;
+            if (ch == null) return;
+            Vector3 d = e.faceTarget - ch.transform.position;
+            d.y = 0f;
+            if (d.sqrMagnitude < 0.09f) return;
+            ch.SetLookDir(d.normalized);
+        }
+
+        /// <summary>Detecte le blocage et tente de franchir la marche (AutoJumpLedge maison).</summary>
+        private static void WatchStuck(Entry e, Vector3 pos, float dt, Vector3 moveDir)
+        {
+            Character ch = e.character;
+            if (ch == null) return;
+            if (moveDir.sqrMagnitude < 0.05f)
+            {
+                e.stuckFor = 0f;
+                e.lastPos = pos;
+                return;
+            }
+            if ((pos - e.lastPos).sqrMagnitude < 0.0016f) e.stuckFor += dt;   // < 4 cm
+            else
+            {
+                e.stuckFor = 0f;
+                e.lastPos = pos;
+                return;
+            }
+            if (e.stuckFor < 0.35f) return;
+
+            if (TryStepUp(ch, moveDir))
+            {
+                e.stuckFor = 0f;
+                e.lastPos = pos;
+                return;
+            }
+            if (TryStepDown(ch, moveDir))
+            {
+                e.stuckFor = 0f;
+                e.lastPos = pos;
+                return;
+            }
+            // pas une marche : on essaie de contourner (escorte)
+            if (e.escort != null && e.stuckFor > 1.2f)
+            {
+                e.detourAngle = e.detourAngle > 0f ? -55f : 55f;
+                e.detourUntil = Time.time + 1.4f;
+                e.stuckFor = 0.6f;
+            }
+        }
+
+        /// <summary>
+        /// Franchit une marche devant le PNJ. Le jeu n'a pas d'API escalier :
+        /// AutoJumpLedge (present seulement sur goblin_stepladder et Ashland_Steepstair)
+        /// fait exactement ca via Character.OnAutoJump. On rejoue le meme appel :
+        /// une marche devant + un espace libre au-dessus = un saut.
+        /// </summary>
+        private static bool TryStepUp(Character ch, Vector3 moveDir)
+        {
+            Vector3 fwd = new Vector3(moveDir.x, 0f, moveDir.z);
+            if (fwd.sqrMagnitude < 0.01f) return false;
+            fwd.Normalize();
+            Vector3 pos = ch.transform.position;
+            int mask = SolidMask();
+            RaycastHit hit;
+            if (!Physics.Raycast(pos + Vector3.up * 0.85f, fwd, out hit, 0.85f, mask)) return false;
+            if (hit.normal.y > 0.6f) return false;                    // ce n'est pas un obstacle vertical
+            RaycastHit top;
+            if (!Physics.Raycast(hit.point + Vector3.up * 2.5f, Vector3.down, out top, 4f, mask)) return false;
+            float rise = top.point.y - pos.y;
+            if (rise < StairMin || rise > StairMax) return false;      // trop bas (marche) ou trop haut (mur)
+            if (Physics.CheckSphere(top.point + Vector3.up * 1.0f, 0.35f, mask)) return false;  // pas de place
+            if (!ch.IsOnGround()) return false;
+            ch.OnAutoJump(fwd, StairUpVel, StairForwardVel);
+            if (Verbose)
+                ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcAmbient] step-up " + rise.ToString("0.00") + " m");
+            return true;
+        }
+
+        /// <summary>
+        /// Descend une marche. La capsule du PNJ est bloquee par la face verticale
+        /// de la marche (Valheim n'a pas de step offset) : on fait donc un petit saut
+        /// vers l'avant avec une vitesse verticale positive, ce qui degage le bord
+        /// de la marche et laisse le PNJ retomber sur la marche du dessous.
+        /// </summary>
+        private static bool TryStepDown(Character ch, Vector3 moveDir)
+        {
+            Vector3 fwd = new Vector3(moveDir.x, 0f, moveDir.z);
+            if (fwd.sqrMagnitude < 0.01f) return false;
+            fwd.Normalize();
+            Vector3 pos = ch.transform.position;
+            int mask = SolidMask();
+
+            // un mur devant ? alors ce n'est pas une marche descendante
+            RaycastHit wall;
+            if (Physics.Raycast(pos + Vector3.up * 0.9f, fwd, out wall, 1.2f, mask) && wall.normal.y <= 0.6f)
+                return false;
+
+            // sol plus bas devant ?
+            RaycastHit ground;
+            Vector3 probe = pos + fwd * 0.85f + Vector3.up * 0.15f;
+            if (!Physics.Raycast(probe, Vector3.down, out ground, 3.0f, mask)) return false;
+            float drop = pos.y - ground.point.y;
+            if (drop < StairMin || drop > 1.6f) return false;   // pas une marche, ou un vrai precipice
+            if (!ch.IsOnGround()) return false;
+
+            ch.OnAutoJump(fwd, StepDownUpVel, StepDownForwardVel);
+            if (Verbose)
+                ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcAmbient] step-down " + drop.ToString("0.00") + " m");
+            return true;
+        }
+
+        /// <summary>Empêche de marcher dans le vide.</summary>
+        private static bool SafeGround(Vector3 pos, Vector3 dir)
+        {
+            Vector3 probe = pos + dir * 1.6f;
+            float h;
+            if (ZoneSystem.instance != null && ZoneSystem.instance.GetSolidHeight(probe, out h))
+                return pos.y - h < 2.5f;
+            return true;
+        }
+
+        private static Vector3 PickWanderTarget(Entry e)
+        {
+            // On reste sur la meme plateforme que le spawn : sinon le PNJ marche
+            // dans le vide (ou plonge d'une tour) pour rejoindre une cible.
+            float anchorY = e.anchor.y;
+            for (int i = 0; i < 6; i++)
+            {
+                float ang = UnityEngine.Random.value * Mathf.PI * 2f;
+                float r = Mathf.Sqrt(UnityEngine.Random.value) * WanderRadius;
+                Vector3 p = e.anchor + new Vector3(Mathf.Cos(ang) * r, 0f, Mathf.Sin(ang) * r);
+                float h;
+                if (ZoneSystem.instance != null && ZoneSystem.instance.GetSolidHeight(p, out h))
+                {
+                    if (Mathf.Abs(h - anchorY) > 1.5f) continue;   // autre niveau : on refuse
+                    p.y = h;
+                }
+                return p;
+            }
+            return e.anchor;
+        }
+
+        private static bool PlayerNear(Entry e)
+        {
+            if (e.character == null) return false;
+            Vector3 pos = e.character.transform.position;
+            float range = PlayerRange * PlayerRange;
+            List<Player> players = Player.GetAllPlayers();
+            if (players == null) return false;
+            for (int i = 0; i < players.Count; i++)
+            {
+                Player p = players[i];
+                if (p == null || p.IsDead()) continue;
+                if ((p.transform.position - pos).sqrMagnitude <= range) return true;
+            }
+            return false;
+        }
+
+        // ------------------------------------------------------------- LivingNorsemen
+        /// <summary>
+        /// Destination reelle du PNJ pilote par LivingNorsemen, quand elle est connue
+        /// (patrouille, retour au foyer, aller au travail). Les autres commandes
+        /// (Stay, DepositXxx, ...) n'ont pas de position : on les ignore et on laisse
+        /// le PNJ errer, sinon il resterait fige pour toujours.
+        /// </summary>
+        private static bool TryGetLivingTarget(Entry e, out Vector3 target)
+        {
+            target = Vector3.zero;
+            if (!InitLiving()) return false;
+            try
+            {
+                if (!e.livingChecked)
+                {
+                    e.livingChecked = true;
+                    e.living = e.character.GetComponent(_livingType);
+                }
+                if (e.living == null) return false;
+                object cmd = _livingCommand.GetValue(e.living, null);
+                string name = cmd == null ? "None" : cmd.ToString();
+                PropertyInfo pi = null;
+                if (string.Equals(name, "PatrolRoute", StringComparison.Ordinal)) pi = _livingPatrol;
+                else if (string.Equals(name, "GoHome", StringComparison.Ordinal)) pi = _livingHome;
+                else if (string.Equals(name, "GoToWork", StringComparison.Ordinal)) pi = _livingWork;
+                if (pi == null) return false;
+                object v = pi.GetValue(e.living, null);
+                if (!(v is Vector3)) return false;
+                target = (Vector3)v;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static bool InitLiving()
+        {
+            if (_livingChecked) return _livingType != null;
+            _livingChecked = true;
+            try
+            {
+                _livingType = AccessTools.TypeByName("LivingNorsemen.LivingNorseman");
+                if (_livingType == null) return false;
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                _livingCommand = _livingType.GetProperty("CurrentCommand", flags);
+                _livingPatrol = _livingType.GetProperty("PatrolPointB", flags);
+                _livingHome = _livingType.GetProperty("HomePosition", flags);
+                _livingWork = _livingType.GetProperty("WorkPosition", flags);
+                return true;
+            }
+            catch
+            {
+                _livingType = null;
+                return false;
+            }
+        }
+
+        private static int SolidMask()
+        {
+            if (_solidMask < 0)
+            {
+                _solidMask = LayerMask.GetMask(new string[]
+                {
+                    "Default", "static_solid", "Default_small", "piece", "terrain", "vehicle"
+                });
+                if (_solidMask == 0) _solidMask = ~0;
+            }
+            return _solidMask;
+        }
+
+        // ------------------------------------------------------------------ rapport
+        private static void LogSettings()
+        {
+            ManagerNPCRP.Instance?.Log.LogInfo(string.Format(
+                "[RpNpcAmbient] reglages : actif={0} errance={1}m portee={2}m facing={3}s escalier={4}/{5} descente={6}/{7}",
+                Enabled, WanderRadius, PlayerRange, FaceSeconds,
+                StairUpVel, StairForwardVel, StepDownUpVel, StepDownForwardVel));
+        }
+
+        private static void Report()
+        {
+            if (Time.time < _nextReport) return;
+            _nextReport = Time.time + 15f;
+            int near = 0, driving = 0, stuck = 0;
+            foreach (KeyValuePair<BaseAI, Entry> kv in ByAi)
+            {
+                Entry e = kv.Value;
+                if (e.character == null) continue;
+                if (e.driving) driving++;
+                if (e.stuckFor > 0.5f) stuck++;
+                if (PlayerNear(e)) near++;
+            }
+            ManagerNPCRP.Instance?.Log.LogInfo(
+                string.Format("[RpNpcAmbient] pnJ={0} pres={1} pilotes={2} bloques={3}",
+                    ByAi.Count, near, driving, stuck));
+        }
+    }
+
+    /// <summary>
+    /// Represailles des gardes (allegence).
+    ///
+    /// Regles :
+    ///   - un garde frappe par un joueur (ou par un PNJ RP) se defend, meme si
+    ///     l'agresseur est de sa propre allegence ;
+    ///   - un garde qui TEMOIGNE d'une agression sur un PNJ proche ne s'interesse
+    ///     qu'a un agresseur d'allegence ETRANGERE (systeme d'allegence du mod :
+    ///     career du joueur vs faction/clan du PNJ) ;
+    ///   - un groupe de joueurs : le garde ne cible que les joueurs d'allegence
+    ///     etrangere, les allies restent ignores.
+    ///
+    /// Pourquoi le "detampage" virtuel : dans le jeu, un viking tampon ne peut
+    /// pas cibler un joueur (VikingAI.SetTarget teste !m_viking.IsTamed()) et
+    /// FactionManager.IsEnemyToPlayers renvoie false pour un PNJ tampon. On
+    /// leve donc le statut de tampon POUR LE TEMPS DE LA PROVOCATION (patch de
+    /// Character.IsTamed, rien n'est ecrit dans le ZDO), et on tranche ensuite
+    /// l'hostilite joueur par joueur dans le patch BaseAI.IsEnemy du mod :
+    ///   - l'agresseur direct  -> ennemi (meme de sa propre allegence)
+    ///   - un joueur etranger   -> ennemi (systeme d'allegence)
+    ///   - un joueur allie      -> explicitement NON ennemi
+    /// </summary>
+    internal static class RpNpcCombat
+    {
+        internal static bool Enabled = true;
+        internal static float WitnessRadius = 20f;
+        internal static float ProvokeSeconds = 60f;
+        internal static bool Verbose = false;
+
+        private static ConfigEntry<bool> _enabled;
+        private static ConfigEntry<float> _radius;
+        private static ConfigEntry<float> _provokeSeconds;
+        private static ConfigEntry<bool> _verbose;
+
+        private sealed class Provocation
+        {
+            public Viking Guard;
+            public Character Aggressor;
+            public BaseAI Ai;
+            public VikingAI VikingAi;
+            public float Until;
+            public float NextAssert;
+            public bool WasHuntingPlayer;
+            public bool HuntCaptured;
+            public bool OldFleeHurt;      // m_fleeIfHurtWhenTargetCantBeReached
+            public float OldFleeLowHealth;// m_fleeIfLowHealth
+            public bool FlagsCaptured;
+            public bool OldDespawnInDay;  // desactivation du despawn de jour
+            public bool DespawnCaptured;
+            public string AggressorName;
+            public string Reason;
+        }
+
+        private static readonly Dictionary<int, Provocation> Provoked = new Dictionary<int, Provocation>();
+        private static bool _rpcRegistered;
+
+        // --- cache des reflexions (resolu une seule fois) ---
+        private static MethodInfo _setAlerted;
+        private static MethodInfo _setEmotion;
+        private static MethodInfo _setMovement;
+        private static MethodInfo _setTarget;
+        private static FieldInfo _targetField;
+        private static bool _cacheReady;
+
+        // --- suivi du joueur le plus proche (1 lecture/seconde) ---
+        private static float _nextPlayerScan;
+        private static Vector3 _playerPos;
+        private static bool _playerKnown;
+
+        // ------------------------------------------------------------------ installation
+        internal static void Apply(Harmony harmony, ConfigFile config)
+        {
+            try
+            {
+                if (config != null)
+                {
+                    _enabled = config.Bind("Combat", "GuardRetaliation", true,
+                        "Les gardes RP ripostent quand ils sont frappes, et temoignent les agressions d'allegence etrangere.");
+                    _radius = config.Bind("Combat", "WitnessRadius", 20f,
+                        "Rayon (m) dans lequel un garde temoin d'une agression devient hostile.");
+                    _provokeSeconds = config.Bind("Combat", "ProvokeSeconds", 60f,
+                        "Duree (s) pendant laquelle le garde reste hostile apres la provocation.");
+                    _verbose = config.Bind("Combat", "Verbose", false,
+                        "Log detaille des provoquations.");
+                    Enabled = _enabled.Value;
+                    WitnessRadius = _radius.Value;
+                    ProvokeSeconds = _provokeSeconds.Value;
+                    Verbose = _verbose.Value;
+                }
+
+                ResolveCache();
+
+                MethodInfo damage = AccessTools.Method(typeof(Character), "Damage", new[] { typeof(HitData) });
+                if (damage != null)
+                {
+                    harmony.Patch(damage, postfix: new HarmonyMethod(typeof(RpNpcCombat), nameof(DamagePostfix)));
+                    ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook Character.Damage : represailles des gardes actives.");
+                }
+                else
+                {
+                    ManagerNPCRP.Instance?.Log.LogWarning("[RpNpcCombat] Character.Damage introuvable : represailles inactives.");
+                }
+
+                // Detampage virtuel : un garde provoque redevient un combattant.
+                MethodInfo isTamed = AccessTools.Method(typeof(Character), "IsTamed", Type.EmptyTypes);
+                if (isTamed != null)
+                {
+                    harmony.Patch(isTamed, prefix: new HarmonyMethod(typeof(RpNpcCombat), nameof(IsTamedPrefix)));
+                    ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook Character.IsTamed : detampage temporaire des gardes provoque.");
+                }
+                else
+                {
+                    ManagerNPCRP.Instance?.Log.LogWarning("[RpNpcCombat] Character.IsTamed introuvable : les gardes resteront tamables.");
+                }
+
+                // UpdateFlee sort de l'IA AVANT la section d'attaque : un PNJ provoque
+                // ne doit jamais fuir (c'est l'attitude "sauvage effraye").
+                MethodInfo flee = AccessTools.Method(typeof(VikingAI), "UpdateFlee");
+                if (flee != null)
+                {
+                    harmony.Patch(flee, prefix: new HarmonyMethod(typeof(RpNpcCombat), nameof(UpdateFleePrefix)));
+                    ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook VikingAI.UpdateFlee : pas de fuite pendant la riposte.");
+                }
+
+                foreach (string mn in new[] { "UpdateNoMonsterArea", "UpdateAvoidFire", "UpdateConsume" })
+                {
+                    MethodInfo mm = AccessTools.Method(typeof(VikingAI), mn);
+                    if (mm != null)
+                    {
+                        harmony.Patch(mm, prefix: new HarmonyMethod(typeof(RpNpcCombat), nameof(NoFleeBehaviourPrefix)));
+                        ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook VikingAI." + mn + " : pas de sortie de l'IA pendant la riposte.");
+                    }
+                }
+
+                // Au contact, PheromoneFleeCheck fait fuir le PNJ au lieu de frapper.
+                MethodInfo pheromone = AccessTools.Method(typeof(MonsterAI), "PheromoneFleeCheck");
+                if (pheromone != null)
+                {
+                    harmony.Patch(pheromone, prefix: new HarmonyMethod(typeof(RpNpcCombat), nameof(NoFleeBehaviourPrefix)));
+                    ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook MonsterAI.PheromoneFleeCheck : pas de fuite au contact.");
+                }
+
+                // Filet de securite : aucun PNJ provoque ne doit fuir, quelle qu'en soit la source.
+                MethodInfo fleeMethod = AccessTools.Method(typeof(BaseAI), "Flee", new[] { typeof(float), typeof(Vector3) });
+                if (fleeMethod != null)
+                {
+                    harmony.Patch(fleeMethod, prefix: new HarmonyMethod(typeof(RpNpcCombat), nameof(NoFleeBehaviourPrefix)));
+                    ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook BaseAI.Flee : fuite bloquee pendant la riposte.");
+                }
+
+                // UpdateCircleTarget / UpdateCirculate tournent autour de la cible au lieu
+                // d'attaquer (tournoiement = attitude effrayee, sortie de l'IA).
+                MethodInfo circle = AccessTools.Method(typeof(VikingAI), "UpdateCircleTarget");
+                if (circle != null)
+                {
+                    harmony.Patch(circle, prefix: new HarmonyMethod(typeof(RpNpcCombat), nameof(NoFleeBehaviourPrefix)));
+                    ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook VikingAI.UpdateCircleTarget : attaque au lieu de tourner.");
+                }
+                MethodInfo circulate = AccessTools.Method(typeof(VikingAI), "UpdateCirculate");
+                if (circulate != null)
+                {
+                    harmony.Patch(circulate, prefix: new HarmonyMethod(typeof(RpNpcCombat), nameof(NoFleeBehaviourPrefix)));
+                    ManagerNPCRP.Instance?.Log.LogInfo("[RpNpcCombat] hook VikingAI.UpdateCirculate : attaque au lieu de tourner.");
+                }
+            }
+            catch (Exception ex)
+            {
+                ManagerNPCRP.Instance?.Log.LogWarning("RpNpcCombat.Apply : " + ex.Message);
+            }
+        }
+
+        private static void ResolveCache()
+        {
+            if (_cacheReady) return;
+            _cacheReady = true;
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            _setAlerted = AccessTools.Method(typeof(BaseAI), "SetAlerted", new[] { typeof(bool) });
+            _setEmotion = FindMethod(typeof(VikingAI), "SetEmotion", flags, typeof(int));
+            _setMovement = FindMethod(typeof(VikingAI), "SetMovement", flags, typeof(int));
+            _setTarget = FindMethod(typeof(VikingAI), "SetTarget", flags, typeof(Character));
+            _targetField = AccessTools.Field(typeof(VikingAI), "m_vikingTargetCreature");
+        }
+
+        private static MethodInfo FindMethod(Type type, string name, BindingFlags flags, Type parameter)
+        {
+            try
+            {
+                foreach (MethodInfo mi in type.GetMethods(flags))
+                {
+                    if (mi.Name != name) continue;
+                    ParameterInfo[] ps = mi.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType == parameter) return mi;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // ------------------------------------------------------------------ detection d'une agression
+        private static void DamagePostfix(Character __instance, HitData hit)
+        {
+            try
+            {
+                if (_enabled != null && !_enabled.Value) return;
+                if (__instance == null || hit == null) return;
+                Viking victim = __instance as Viking;
+                if (victim == null) return;
+                ZNetView vview = victim.GetComponent<ZNetView>();
+                if (vview == null) return;
+                ZDO vzdo = vview.GetZDO();
+                if (vzdo == null || !RpNetKeys.IsRpNpc(vview)) return;
+
+                Character aggressor = hit.GetAttacker();
+                if (aggressor == null || aggressor == __instance) return;
+                Player aggPlayer = aggressor as Player;
+                bool aggIsRp = aggressor is Viking && RpNetKeys.IsRpNpc(aggressor.GetComponent<ZNetView>());
+                if (aggPlayer == null && !aggIsRp) return;
+
+                float radius = _radius != null ? _radius.Value : WitnessRadius;
+                Vector3 center = __instance.transform.position;
+                string aggName = aggPlayer != null ? aggPlayer.GetPlayerName() : ("NPC-" + RpIdOf(aggressor));
+
+                // 1) la victime elle-meme : TOUT PNJ frappe change d'etat et se defend
+                //    (detampage + chasse a l'agresseur), quel que soit son role.
+                Provoke(victim, aggressor, aggName, "agression directe");
+
+                // 2) les temoins : seulement si l'agresseur est d'une allegence etrangere
+                List<Character> all = Character.GetAllCharacters();
+                for (int i = 0; i < all.Count; i++)
+                {
+                    Character c = all[i];
+                    if (c == null || c == __instance) continue;
+                    Viking cv = c as Viking;
+                    if (cv == null) continue;
+                    if (Vector3.Distance(c.transform.position, center) > radius) continue;
+                    ZNetView cvv = cv.GetComponent<ZNetView>();
+                    if (cvv == null) continue;
+                    ZDO czdo = cvv.GetZDO();
+                    if (czdo == null || !RpNetKeys.IsRpNpc(cvv)) continue;
+                    if (!IsCombatant(cv, czdo))
+                    {
+                        // un civil temoin d'une agression ne combat pas : il fuit
+                        RpNpcAmbient.Flee(cv, center, 6f);
+                        continue;
+                    }
+                    if (!cvv.IsOwner()) continue;          // chaque proprietaire gere ses propres PNJ
+                    if (!IsForeignAllegiance(aggressor, cv)) continue;
+                    Provoke(cv, aggressor, aggName, "temoignage");
+                }
+
+                // 3) signal aux autres clients : leurs gardes a proximite de la victime
+                NotifyRemoteWitnesses(vzdo.GetString(RpNetKeys.RpIdKey, ""), aggName);
+            }
+            catch (Exception ex)
+            {
+                ManagerNPCRP.Instance?.Log.LogWarning("[RpNpcCombat] DamagePostfix : " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Allegence etrangere ? (option B : simple comparaison de faction)
+        /// L'allegence du joueur = la faction de sa carriere ; celle du garde = sa
+        /// faction de reputation (repFaction si defini, sinon faction du clan).
+        /// Deux factions differentes = allegence etrangere. Les gardes nomades
+        /// (clan Itinerants) restent negres, comme le veut le mod.
+        /// </summary>
+        /// <summary>
+        /// Un PNJ qui se defend : les gardes (role Guard/Soldier/Watchman ou
+        /// profession Guard) et les chefs de clan ("Voix du clan - ..."). Leurs
+        /// statistiques restent celles du prefab (ils ne sont pas des boss).
+        /// </summary>
+        private static bool IsCombatant(Viking viking, ZDO zdo)
+        {
+            if (RpNetKeys.IsGuardNpc(zdo)) return true;
+            try
+            {
+                ManagerNPCRP.NpcDefinition npc = ReputationManager.NpcOfViking(viking);
+                if (npc == null) return false;
+                string role = npc.role ?? "";
+                if (role.StartsWith("Voix du clan", StringComparison.OrdinalIgnoreCase)) return true;  // chef de clan
+                if (role.StartsWith("Chef", StringComparison.OrdinalIgnoreCase)) return true;            // chef d'escorte, etc.
+            }
+            catch { }
+            return false;
+        }
+
+        internal static bool IsForeignAllegiance(Character aggressor, Viking guard)
+        {
+            try
+            {
+                ManagerNPCRP.NpcDefinition guardNpc = ReputationManager.NpcOfViking(guard);
+                if (guardNpc == null) return true;
+                string gd = ReputationManager.RepFactionOf(guardNpc);
+                if (string.IsNullOrEmpty(gd)) return true;
+
+                Player aggPlayer = aggressor as Player;
+                if (aggPlayer != null)
+                {
+                    string pf = PlayerFaction(aggPlayer);
+                    if (string.IsNullOrEmpty(pf)) return true;   // carriere inconnue : etranger
+                    if (string.Equals(guardNpc.clan, "Itinerants", StringComparison.OrdinalIgnoreCase)) return false;
+                    return !string.Equals(pf, gd, StringComparison.OrdinalIgnoreCase);
+                }
+
+                // agresseur PNJ : faction de reputation differente
+                Viking aggViking = aggressor as Viking;
+                if (aggViking == null) return true;
+                ManagerNPCRP.NpcDefinition aggNpc = ReputationManager.NpcOfViking(aggViking);
+                if (aggNpc == null) return true;
+                string ag = ReputationManager.RepFactionOf(aggNpc);
+                if (string.IsNullOrEmpty(ag)) return true;
+                return !string.Equals(ag, gd, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        /// <summary>Faction (= allegence) de la carriere du joueur.</summary>
+        private static string PlayerFaction(Player p)
+        {
+            try
+            {
+                string career = ReputationManager.CareerOfPlayer(p);
+                if (string.IsNullOrEmpty(career)) return "";
+                ManagerNPCRP.NpcDatabase db = ManagerNPCRP.Instance != null ? ManagerNPCRP.Instance.Database : null;
+                if (db == null) return "";
+                CareerDefinition cd;
+                if (db.careers.TryGetValue(career, out cd) && cd != null)
+                    return cd.faction ?? "";
+                return "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        // ------------------------------------------------------------------ provocation
+        private static void Provoke(Viking guard, Character aggressor, string aggressorName, string reason)
+        {
+            int id = guard.GetInstanceID();
+            Provocation p;
+            if (!Provoked.TryGetValue(id, out p))
+            {
+                p = new Provocation { Guard = guard };
+                Provoked[id] = p;
+            }
+            p.Aggressor = aggressor;
+            p.Until = Time.time + (_provokeSeconds != null ? _provokeSeconds.Value : ProvokeSeconds);
+            p.AggressorName = aggressorName;
+            p.Reason = reason;
+            p.NextAssert = 0f;
+            p.Ai = guard.GetComponent<BaseAI>();
+            p.VikingAi = guard.GetComponent<VikingAI>();
+            if (!p.HuntCaptured && p.Ai != null)
+            {
+                try { p.WasHuntingPlayer = p.Ai.HuntPlayer(); } catch { p.WasHuntingPlayer = false; }
+                p.HuntCaptured = true;
+            }
+            // "DespawnInDay" fait echouer MonsterAI.HuntPlayer() en plein jour :
+            // le PNJ ne s'alerte pas et UpdateDespawn le fait disparaitre.
+            // On le desactive pendant la riposte (restaure a la fin).
+            if (!p.DespawnCaptured)
+            {
+                try
+                {
+                    MonsterAI mai = p.Ai as MonsterAI;
+                    if (mai != null)
+                    {
+                        p.OldDespawnInDay = mai.DespawnInDay();
+                        p.DespawnCaptured = true;
+                        mai.SetDespawnInDay(false);
+                    }
+                }
+                catch { }
+            }
+            // Les Norsemen ont "m_fleeIfHurtWhenTargetCantBeReached = true" et
+            // "m_fleeIfLowHealth = 0.2" : au premier coup recu le PNJ FUIT au lieu de
+            // riposter (comportement "sauvage effraye"). On desactive ces deux
+            // reflexes pendant la provocation.
+            if (!p.FlagsCaptured && p.VikingAi != null)
+            {
+                try
+                {
+                    p.OldFleeHurt = p.VikingAi.m_fleeIfHurtWhenTargetCantBeReached;
+                    p.OldFleeLowHealth = p.VikingAi.m_fleeIfLowHealth;
+                    p.FlagsCaptured = true;
+                    p.VikingAi.m_fleeIfHurtWhenTargetCantBeReached = false;
+                    p.VikingAi.m_fleeIfLowHealth = 0f;
+                }
+                catch { }
+            }
+
+            AssertPosture(p, true);
+
+            if (_verbose != null && _verbose.Value)
+            {
+                string diag = "";
+                try
+                {
+                    if (p.Ai != null)
+                    {
+                        Character cible = p.Ai.GetTargetCreature();
+                        diag = " aggravatable=" + p.Ai.IsAggravatable() + " aggrave=" + p.Ai.IsAggravated() +
+                               " hunt=" + p.Ai.HuntPlayer() + " alerte=" + p.Ai.IsAlerted() +
+                               " tame=" + p.Guard.IsTamed() +
+                               " cible=" + (cible != null ? cible.name : "aucune");
+                    }
+                    if (p.VikingAi != null)
+                    {
+                        ItemDrop.ItemData arme = p.VikingAi.m_viking.GetCurrentWeapon();
+                        diag += " emo=" + p.VikingAi.m_behaviour + " mvt=" + p.VikingAi.m_moveType +
+                                " arme=" + (arme != null ? arme.m_shared.m_name : "aucune");
+                    }
+                }
+                catch { }
+                ManagerNPCRP.Instance?.Log.LogInfo(
+                    "[RpNpcCombat] pnj provoque : " + guard.name + " (" + reason + "), agresseur=" + aggressorName + diag);
+            }
+        }
+
+        // Posture de combat : agressive, alerte, aggravee, et cible forcee.
+        private static void AssertPosture(Provocation p, bool forceTarget)
+        {
+            if (p == null || p.Guard == null) return;
+            try
+            {
+                if (p.Ai != null)
+                {
+                    try { p.Ai.SetAggravated(true, BaseAI.AggravatedReason.Damage); } catch { }
+                    try { if (_setAlerted != null) _setAlerted.Invoke(p.Ai, new object[] { true }); } catch { }
+                    // Sans ce switch, l'IA ne s'alerte pas et fuit au lieu de
+                    // combattre (UpdateFlee sort de l'IA avant l'attaque).
+                    try { p.Ai.SetHuntPlayer(true); } catch { }
+                }
+                if (p.VikingAi != null)
+                {
+                    // Emotion.Aggressive = 0, Movement.Patrol = 0
+                    try { if (_setEmotion != null) _setEmotion.Invoke(p.VikingAi, new object[] { 0 }); } catch { }
+                    try { if (_setMovement != null) _setMovement.Invoke(p.VikingAi, new object[] { 0 }); } catch { }
+                    if (forceTarget && p.Aggressor != null && _setTarget != null)
+                    {
+                        bool same = false;
+                        try
+                        {
+                            if (_targetField != null)
+                            {
+                                object cur = _targetField.GetValue(p.VikingAi);
+                                same = cur != null && ReferenceEquals(cur, p.Aggressor);
+                            }
+                        }
+                        catch { }
+                        if (!same)
+                        {
+                            // SetTarget exige une cible vide : on vide d'abord.
+                            try { _setTarget.Invoke(p.VikingAi, new object[] { null }); } catch { }
+                            try { _setTarget.Invoke(p.VikingAi, new object[] { p.Aggressor }); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // ------------------------------------------------------------------ resolution d'hostilite (par joueur)
+        /// <summary>
+        /// Verdict pour BaseAI.IsEnemy quand un garde est provoque :
+        ///   -1 = sans objet, 0 = ennemi (true), 1 = explicitement non ennemi (false).
+        /// </summary>
+        internal static int ResolveEnemy(Character a, Character b)
+        {
+            if (Provoked.Count == 0) return -1;
+            Provocation p;
+            Viking guard;
+            Player player;
+            Character other;
+
+            Viking va = a as Viking;
+            if (va != null && Provoked.TryGetValue(va.GetInstanceID(), out p) && b is Player)
+            {
+                guard = va; player = (Player)b; other = b;
+            }
+            else
+            {
+                Viking vb = b as Viking;
+                if (vb != null && Provoked.TryGetValue(vb.GetInstanceID(), out p) && a is Player)
+                {
+                    guard = vb; player = (Player)a; other = a;
+                }
+                else return -1;
+            }
+
+            // l'agresseur direct : ennemi, meme de la propre allegence du garde
+            if (p.Aggressor != null && p.Aggressor == other) return 0;
+            // sinon : allegence etrangere -> ennemi, allies -> ignores
+            if (player != null && IsForeignAllegiance(player, guard)) return 0;
+            return 1;
+        }
+
+        // ------------------------------------------------------------------ pas de fuite
+        /// <summary>Un PNJ provoque ne fuit pas : on saute VikingAI.UpdateFlee.</summary>
+        private static bool UpdateFleePrefix(VikingAI __instance, ref bool __result)
+        {
+            try
+            {
+                if (__instance != null && IsProvoked(__instance.m_viking))
+                {
+                    __result = false;
+                    return false;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        /// <summary>Un PNJ provoque ne tourne pas autour de sa cible : on saute le comportement.</summary>
+        private static bool NoFleeBehaviourPrefix(MonsterAI __instance, ref bool __result)
+        {
+            try
+            {
+                VikingAI vai = __instance as VikingAI;
+                Viking v = vai != null ? vai.m_viking : (__instance != null ? __instance.GetComponent<Viking>() : null);
+                if (v != null && IsProvoked(v))
+                {
+                    __result = false;
+                    return false;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        // ------------------------------------------------------------------ detampage virtuel
+        private static bool IsTamedPrefix(Character __instance, ref bool __result)
+        {
+            if (Provoked.Count == 0) return true;
+            Provocation p;
+            if (!Provoked.TryGetValue(__instance.GetInstanceID(), out p)) return true;
+            if (Time.time > p.Until) return true;
+            __result = false;
+            return false;
+        }
+
+        // ------------------------------------------------------------------ maintenance (appelee depuis ManagerNPCRP.Update)
+        internal static void Tick()
+        {
+            if (Provoked.Count == 0) return;
+            float now = Time.time;
+
+            if (now >= _nextPlayerScan)
+            {
+                _nextPlayerScan = now + 1f;
+                UpdatePlayerPos();
+            }
+
+            List<int> expired = null;
+            foreach (KeyValuePair<int, Provocation> kv in Provoked)
+            {
+                Provocation p = kv.Value;
+                if (p.Guard == null) { (expired ??= new List<int>()).Add(kv.Key); continue; }
+                if (now > p.Until)
+                {
+                    (expired ??= new List<int>()).Add(kv.Key);
+                    RestorePosture(p);
+                    continue;
+                }
+                bool near = _playerKnown && Vector3.Distance(p.Guard.transform.position, _playerPos) < 80f;
+                if (now < p.NextAssert) continue;
+                p.NextAssert = now + (near ? 0.25f : 2f);
+                AssertPosture(p, near);
+            }
+            if (expired != null)
+            {
+                for (int i = 0; i < expired.Count; i++) Provoked.Remove(expired[i]);
+            }
+        }
+
+        private static void UpdatePlayerPos()
+        {
+            _playerKnown = false;
+            try
+            {
+                List<Player> players = Player.GetAllPlayers();
+                if (players == null) return;
+                float best = float.MaxValue;
+                for (int i = 0; i < players.Count; i++)
+                {
+                    Player p = players[i];
+                    if (p == null) continue;
+                    Vector3 pos = p.transform.position;
+                    float d = _playerKnown ? (pos - _playerPos).sqrMagnitude : 0f;
+                    if (!_playerKnown || d < best) { best = d; _playerPos = pos; _playerKnown = true; }
+                }
+            }
+            catch { }
+        }
+
+        private static void RestorePosture(Provocation p)
+        {
+            if (p == null) return;
+            try
+            {
+                if (p.Ai != null && p.HuntCaptured)
+                {
+                    try { p.Ai.SetHuntPlayer(p.WasHuntingPlayer); } catch { }
+                }
+                if (p.VikingAi != null && p.FlagsCaptured)
+                {
+                    try
+                    {
+                        p.VikingAi.m_fleeIfHurtWhenTargetCantBeReached = p.OldFleeHurt;
+                        p.VikingAi.m_fleeIfLowHealth = p.OldFleeLowHealth;
+                    }
+                    catch { }
+                }
+                if (p.Ai != null && p.DespawnCaptured)
+                {
+                    try { ((MonsterAI)p.Ai).SetDespawnInDay(p.OldDespawnInDay); } catch { }
+                }
+                ManagerNPCRP.Instance?.RestoreGuardPosture(p.Guard);
+            }
+            catch { }
+        }
+
+        // ------------------------------------------------------------------ RPC inter-clients
+        private static void NotifyRemoteWitnesses(string victimId, string aggressor)
+        {
+            try
+            {
+                if (ZRoutedRpc.instance == null || string.IsNullOrEmpty(victimId)) return;
+                RegisterRpc();
+                ZRoutedRpc.instance.InvokeRoutedRPC(ZRoutedRpc.Everybody, "RP_Provoke", victimId, aggressor);
+            }
+            catch (Exception ex)
+            {
+                ManagerNPCRP.Instance?.Log.LogWarning("[RpNpcCombat] RPC : " + ex.Message);
+            }
+        }
+
+        private static void RegisterRpc()
+        {
+            if (_rpcRegistered) return;
+            try
+            {
+                ZRoutedRpc.instance.Register<string, string>("RP_Provoke", RpcProvoke);
+                _rpcRegistered = true;
+            }
+            catch (Exception ex)
+            {
+                ManagerNPCRP.Instance?.Log.LogWarning("[RpNpcCombat] Register RPC : " + ex.Message);
+            }
+        }
+
+        private static void RpcProvoke(long sender, string npcId, string aggressor)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(npcId)) return;
+                List<Character> all = Character.GetAllCharacters();
+                Vector3 center = Vector3.zero;
+                bool found = false;
+                for (int i = 0; i < all.Count && !found; i++)
+                {
+                    Character c = all[i];
+                    Viking v = c as Viking;
+                    if (v == null) continue;
+                    ZNetView nv = v.GetComponent<ZNetView>();
+                    if (nv == null) continue;
+                    ZDO zdo = nv.GetZDO();
+                    if (zdo == null) continue;
+                    if (!string.Equals(zdo.GetString(RpNetKeys.RpIdKey, ""), npcId, StringComparison.OrdinalIgnoreCase)) continue;
+                    center = c.transform.position;
+                    found = true;
+                }
+                if (!found) return;
+
+                float radius = _radius != null ? _radius.Value : WitnessRadius;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    Character c = all[i];
+                    Viking v = c as Viking;
+                    if (v == null) continue;
+                    if (Vector3.Distance(c.transform.position, center) > radius) continue;
+                    ZNetView nv = v.GetComponent<ZNetView>();
+                    if (nv == null || !nv.IsOwner()) continue;
+                    ZDO zdo = nv.GetZDO();
+                    if (zdo == null || !RpNetKeys.IsRpNpc(nv)) continue;
+                    if (!RpNetKeys.IsGuardNpc(zdo)) continue;
+                    Provoke(v, null, aggressor, "temoignage (distant)");
+                }
+            }
+            catch (Exception ex)
+            {
+                ManagerNPCRP.Instance?.Log.LogWarning("[RpNpcCombat] RpcProvoke : " + ex.Message);
+            }
+        }
+
+        // ------------------------------------------------------------------ helpers
+        internal static bool IsProvoked(Viking v)
+        {
+            if (v == null) return false;
+            Provocation p;
+            if (!Provoked.TryGetValue(v.GetInstanceID(), out p)) return false;
+            return Time.time <= p.Until;
+        }
+
+        internal static bool IsProvoked(Character c)
+        {
+            Viking v = c as Viking;
+            return v != null && IsProvoked(v);
+        }
+
+        private static string RpIdOf(Character c)
+        {
+            ZNetView nv = c.GetComponent<ZNetView>();
+            if (nv == null) return "";
+            ZDO zdo = nv.GetZDO();
+            return zdo != null ? zdo.GetString(RpNetKeys.RpIdKey, "") : "";
         }
     }
 }
