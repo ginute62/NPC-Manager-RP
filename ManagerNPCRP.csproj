@@ -25,6 +25,9 @@
 
   <ItemGroup>
     <Compile Include="ManagerNPCRP.cs" />
+    <Compile Include="RpNpcAmbient.cs" />
+    <Compile Include="RpNpcCombat.cs" />
+    <None Update="npc_database.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- Unity : ancien système Input -->
     <Reference Include="UnityEngine.InputLegacyModule">
       <HintPath>$(ManagedDir)\UnityEngine.InputLegacyModule.dll</HintPath>
@@ -74,10 +77,6 @@
     </Reference>
     <Reference Include="Norsemen">
       <HintPath>$(BepInExPlugins)\Norsemen.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="LivingNorsemen">
-      <HintPath>$(BepInExPlugins)\LivingNorsemen.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="ExpandWorldPrefabs">

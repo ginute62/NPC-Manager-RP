@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -38,6 +39,10 @@ namespace NorsemanNpcRp
         private readonly Dictionary<string, NpcDefinition> _npcs =
             new Dictionary<string, NpcDefinition>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<Norseman> _subscribedNorsemen = new HashSet<Norseman>();
+        private readonly Queue<Viking> _pendingVikingApplies = new Queue<Viking>();
+        private readonly HashSet<Viking> _queuedVikingApplies = new HashSet<Viking>();
+        private const int MaxVikingAppliesPerFrame = 2;
+        private const float VikingApplyBudgetSeconds = 0.002f;
         private Harmony _harmony;
         private ManualLogSource _log;
         private string _databasePath;
@@ -45,6 +50,8 @@ namespace NorsemanNpcRp
         private readonly Dictionary<string, Faction> _factionCache =
             new Dictionary<string, Faction>(StringComparer.OrdinalIgnoreCase);
         private bool _autoSpawnDone;
+        private bool _rpRelocationRunning;
+        private ConfigEntry<bool> _throttleIdleRpNpcAi;
         private ConfigEntry<KeyCode> _talkKey;
         private ConfigEntry<KeyCode> _questKey;
         internal KeyCode QuestKeyValue { get { return _questKey != null ? _questKey.Value : KeyCode.P; } }
@@ -62,10 +69,12 @@ namespace NorsemanNpcRp
             _databasePath = Path.Combine(Paths.ConfigPath, ConfigFolderName, DatabaseFileName);
             _itemCatalogPath = Path.Combine(Paths.ConfigPath, ConfigFolderName, ItemCatalogFileName);
             _harmony = new Harmony(PluginGuid);
+            _throttleIdleRpNpcAi = Config.Bind("Performance", "ThrottleIdleRpNpcAI", false,
+                "Experimental: update idle RP NPC AI less often to reduce CPU load. Combat and following NPCs keep the normal cadence. Restart required.");
             // la base d'abord : aucun patch réseau ne doit empêcher son chargement
             LoadDatabase();
             // Allègement réseau/CPU multi : throttle ZDO des PNJ RP,
-            // scans Norsemen mutualisés, hygiène lastWorkTime + netstats.
+            // scans des gardes décalés, hygiène lastWorkTime + netstats.
             // (no-op pour les non-owners : clients et solo ne sont pas affectés)
             // chaque patch est isolé en try/catch : un mod absent/incompatible
             // ne doit jamais interrompre le reste du Awake (dialogues, menus...).
@@ -73,6 +82,11 @@ namespace NorsemanNpcRp
             catch (Exception ex)
             {
                 _log.LogError("RpNetThrottle failed (network throttling disabled): " + ex);
+            }
+            if (_throttleIdleRpNpcAi.Value)
+            {
+                try { RpAiUpdateThrottle.Apply(_harmony); }
+                catch (Exception ex) { _log.LogError("RpAiUpdateThrottle failed: " + ex); }
             }
             // Phase 3: attach to Norsemen prefab-definition creation.
             MethodInfo createMethod = AccessTools.Method(typeof(Norseman), "Create");
@@ -132,6 +146,23 @@ namespace NorsemanNpcRp
                 RpTalkOverride.Apply(_harmony);
                 // tame/hunger désactivés pour les PNJ RP (Norsemen "bouffe")
                 RpTameOverride.Apply(_harmony);
+                // Comportement ambiant des PNJ RP : errance autour du point de spawn,
+                // orientation vers le joueur, franchissement des escaliers.
+                RpNpcAmbient.Apply(_harmony, Config);
+                // Represailles des gardes : un garde frappe (ou temoin d'une agression
+                // sur un PNJ proche) devient adversaire de l'agresseur et l'attaque.
+                RpNpcCombat.Apply(_harmony, Config);
+                // Le panneau de quetes est de l'IMGUI : Unity ne consomme le clic
+                // qu'apres le Update du jeu, donc le clic sur "Accepter / Rendre /
+                // Abandonner" declenchait aussi la frappe auto du bouton droit.
+                // On coupe l'entree d'attaque tant que le panneau est ouvert.
+                MethodInfo attackInput = AccessTools.Method(typeof(Player), "PlayerAttackInput",
+                    new[] { typeof(float) });
+                if (attackInput != null)
+                    _harmony.Patch(attackInput, prefix: new HarmonyMethod(typeof(ManagerNPCRP),
+                        nameof(PlayerAttackInputPrefix)));
+                else
+                    _log.LogWarning("PlayerAttackInput introuvable : la frappe auto peut rester active sur le panneau de quetes.");
                 MethodInfo gameStart = AccessTools.Method(typeof(Game), "Start");
                 if (gameStart != null)
                     _harmony.Patch(gameStart, postfix: new HarmonyMethod(typeof(ReputationManager),
@@ -232,6 +263,9 @@ namespace NorsemanNpcRp
         private void Update()
         {
             RpNetStats.Report();   // compteurs réseau (no-op si rp_netstats off)
+            RpPerfStats.Report();  // chronométrage CPU opt-in (rp_perf on/off)
+            ProcessPendingVikingApplies();
+            RpNpcCombat.Tick();
             // T = existing dialogue, O = quest window. One interaction per frame, none while the quest window is open.
             bool talked = false;
             if (_talkKey != null && !QuestUi.IsOpen && Input.GetKeyDown(_talkKey.Value))
@@ -255,6 +289,15 @@ namespace NorsemanNpcRp
             GUI.skin.label.richText = true;
             GUI.skin.label.wordWrap = true;
             QuestUi.OnGui();
+        }
+        // Le panneau de quetes est dessine en IMGUI : Unity ne consomme le clic
+        // qu'apres le Update du jeu, donc un clic sur un bouton du panneau
+        // declenchait aussi la frappe (attaque) du joueur. Coupe l'entree
+        // d'attaque tant que le panneau est ouvert.
+        private static bool PlayerAttackInputPrefix(Player __instance)
+        {
+            if (QuestUi.IsOpen) return false;
+            return true;
         }
         private void OnDestroy()
         {
@@ -280,13 +323,45 @@ namespace NorsemanNpcRp
 
                 if (!File.Exists(_databasePath))
                 {
-                    WriteTemplateDatabase();
-                    _log.LogWarning($"Database not found. Template created: {_databasePath}");
+                    string bundledPath = FindBundledDatabasePath();
+                    if (!string.IsNullOrEmpty(bundledPath))
+                    {
+                        File.Copy(bundledPath, _databasePath, false);
+                        _log.LogInfo($"Bundled database installed: {_databasePath}");
+                    }
+                    else
+                    {
+                        WriteTemplateDatabase();
+                        _log.LogWarning($"Database not found. Template created: {_databasePath}");
+                    }
                 }
                 string json = File.ReadAllText(_databasePath);
                 NpcDatabase database = JsonConvert.DeserializeObject<NpcDatabase>(json);
                 if (database == null)
                     throw new InvalidDataException("JSON deserialized to null.");
+
+                // A first run on an older package may already have written the
+                // empty template. Restore bundled content only for that empty
+                // case, and keep the original file as a backup.
+                string bundledDatabasePath = FindBundledDatabasePath();
+                if (IsEmptyDatabase(database) && !string.IsNullOrEmpty(bundledDatabasePath))
+                {
+                    NpcDatabase bundledDatabase = JsonConvert.DeserializeObject<NpcDatabase>(
+                        File.ReadAllText(bundledDatabasePath));
+                    if (bundledDatabase != null &&
+                        bundledDatabase.npcs != null && bundledDatabase.npcs.Count > 0 &&
+                        bundledDatabase.dialogueSets != null && bundledDatabase.dialogueSets.Count > 0)
+                    {
+                        string backupPath = _databasePath + ".empty-template.bak";
+                        if (!File.Exists(backupPath))
+                            File.Copy(_databasePath, backupPath, false);
+                        File.Copy(bundledDatabasePath, _databasePath, true);
+                        database = bundledDatabase;
+                        _log.LogWarning(
+                            $"Empty RP database restored from bundled defaults. Previous file backed up to: {backupPath}");
+                    }
+                }
+
                 bool migrated = false;
                 // Career ids are matched case-insensitively everywhere.
                 database.careers = database.careers == null
@@ -325,11 +400,14 @@ namespace NorsemanNpcRp
                     SaveDatabase();
                     _log.LogInfo("Database migrated from schema 2 to 3 (backup: npc_database.json.v2.bak).");
                 }
+                int buildingLinkedSpawns = _npcs.Values.Count(n => n != null && n.locations != null &&
+                    n.locations.spawn != null && !string.IsNullOrWhiteSpace(n.locations.spawn.buildingId));
                 _log.LogInfo(
                     $"Database READY: schema={database.schemaVersion}, " +
                     $"factions={database.factions.Count}, clans={database.clans.Count}, " +
                     $"equipmentSets={database.equipmentSets.Count}, " +
-                    $"dialogueSets={database.dialogueSets.Count}, npcs={_npcs.Count}");
+                    $"dialogueSets={database.dialogueSets.Count}, npcs={_npcs.Count}, " +
+                    $"building-linked spawns={buildingLinkedSpawns}");
 
                 return true;
             }
@@ -496,6 +574,31 @@ namespace NorsemanNpcRp
                 _databasePath,
                 JsonConvert.SerializeObject(template, Formatting.Indented));
         }
+
+        private string FindBundledDatabasePath()
+        {
+            string assemblyPath = Assembly.GetExecutingAssembly().Location;
+            if (string.IsNullOrEmpty(assemblyPath))
+                return null;
+
+            string assemblyDirectory = Path.GetDirectoryName(assemblyPath);
+            if (string.IsNullOrEmpty(assemblyDirectory))
+                return null;
+
+            string candidate = Path.Combine(assemblyDirectory, DatabaseFileName);
+            return File.Exists(candidate) ? candidate : null;
+        }
+
+        private static bool IsEmptyDatabase(NpcDatabase database)
+        {
+            return database != null &&
+                   (database.npcs == null || database.npcs.Count == 0) &&
+                   (database.dialogueSets == null || database.dialogueSets.Count == 0) &&
+                   (database.factions == null || database.factions.Count == 0) &&
+                   (database.clans == null || database.clans.Count == 0) &&
+                   (database.careers == null || database.careers.Count == 0) &&
+                   (database.equipmentSets == null || database.equipmentSets.Count == 0);
+        }
         // ---------------------------------------------------------------------
         // PHASE 2 - ZDO SPAWNER
         // ---------------------------------------------------------------------
@@ -563,6 +666,291 @@ namespace NorsemanNpcRp
                          $"{duplicated} id(s) with duplicates.");
             return created;
         }
+
+        /// <summary>
+        /// Moves existing named RP NPC ZDOs to the coordinates in the currently loaded database.
+        /// Unlike spawn_rp_npcs_force, this preserves each existing ZDO and its identity.
+        /// </summary>
+        private bool RelocateConfiguredNPCs()
+        {
+            if (_rpRelocationRunning)
+            {
+                _log.LogWarning("relocate_rp_npcs is already running.");
+                return false;
+            }
+            if (_database == null || !_database.settings.enabled)
+                return false;
+            if (ZNet.instance == null || !ZNet.instance.IsServer() || ZDOMan.instance == null)
+            {
+                _log.LogWarning("relocate_rp_npcs must be executed by the server/host.");
+                return false;
+            }
+
+            _rpRelocationRunning = true;
+            _log.LogInfo("relocate_rp_npcs: asynchronous relocation started; world ZDO scan is being spread across frames.");
+            StartCoroutine(RelocateConfiguredNPCsRoutine());
+            return true;
+        }
+
+        private IEnumerator RelocateConfiguredNPCsRoutine()
+        {
+            int moved = 0, missing = 0, duplicates = 0, queuedLoaded = 0, buildingLinked = 0, failed = 0;
+            try
+            {
+                ZDO[] snapshot = null;
+                string snapshotError = null;
+                try
+                {
+                    snapshot = ZdoAccess.Snapshot();
+                }
+                catch (Exception ex)
+                {
+                    snapshotError = ex.Message;
+                }
+                if (snapshot == null)
+                {
+                    _log.LogError("relocate_rp_npcs aborted: could not snapshot world ZDOs" +
+                                   (string.IsNullOrEmpty(snapshotError) ? "." : ": " + snapshotError));
+                    yield break;
+                }
+
+                Dictionary<string, List<ZDO>> existing = new Dictionary<string, List<ZDO>>(StringComparer.OrdinalIgnoreCase);
+                Dictionary<string, HashSet<ZDOID>> foundIds = new Dictionary<string, HashSet<ZDOID>>(StringComparer.OrdinalIgnoreCase);
+                int scanned = 0, nextProgress = 250000, batchItems = 0;
+                float batchStarted = Time.realtimeSinceStartup;
+                _log.LogInfo($"relocate_rp_npcs: scanning a stable snapshot of {snapshot.Length:N0} world ZDOs in batches.");
+
+                for (int index = 0; index < snapshot.Length; index++)
+                {
+                    ZDO zdo = snapshot[index];
+                    scanned++;
+                    batchItems++;
+                    if (zdo != null && zdo.IsValid())
+                    {
+                        string id = zdo.GetString(RpIdKey, "");
+                        if (!string.IsNullOrEmpty(id) && _npcs.ContainsKey(id))
+                        {
+                            List<ZDO> list;
+                            if (!existing.TryGetValue(id, out list))
+                            {
+                                existing[id] = list = new List<ZDO>();
+                                foundIds[id] = new HashSet<ZDOID>();
+                            }
+                            if (foundIds[id].Add(zdo.m_uid))
+                                list.Add(zdo);
+                        }
+                    }
+
+                    if (scanned >= nextProgress)
+                    {
+                        _log.LogInfo($"relocate_rp_npcs: scanned {scanned:N0}/{snapshot.Length:N0} ZDOs; found {existing.Values.Sum(list => list.Count)} named NPC ZDOs.");
+                        nextProgress += 250000;
+                    }
+                    // Bound each frame's work by both elapsed time and item count. The world may
+                    // contain millions of ZDOs, so a fixed 10k batch can still stall some PCs.
+                    if (batchItems >= 5000 ||
+                        (batchItems >= 256 && Time.realtimeSinceStartup - batchStarted >= 0.003f))
+                    {
+                        batchItems = 0;
+                        batchStarted = Time.realtimeSinceStartup;
+                        yield return null;
+                    }
+                }
+
+            Dictionary<ZDO, Viking> loaded = new Dictionary<ZDO, Viking>();
+            foreach (Character character in Character.GetAllCharacters())
+            {
+                Viking viking = character as Viking;
+                ZNetView view = viking != null ? viking.GetComponent<ZNetView>() : null;
+                ZDO zdo = view != null ? view.GetZDO() : null;
+                if (zdo != null && !loaded.ContainsKey(zdo))
+                    loaded.Add(zdo, viking);
+            }
+
+            PlacementSettings placement = _database.settings.placement ?? new PlacementSettings();
+            int processed = 0;
+            foreach (KeyValuePair<string, NpcDefinition> pair in _npcs)
+            {
+                NpcDefinition npc = pair.Value;
+                SpawnPosition spawn = npc != null && npc.locations != null ? npc.locations.spawn : null;
+                if (spawn == null || !spawn.enabled)
+                    continue;
+
+                List<ZDO> found;
+                if (!existing.TryGetValue(pair.Key, out found) || found.Count == 0)
+                {
+                    missing++;
+                    continue;
+                }
+                if (found.Count != 1)
+                {
+                    duplicates++;
+                    _log.LogWarning($"[{pair.Key}] relocation skipped: {found.Count} ZDOs share this RP id; run rp_audit fix first.");
+                    continue;
+                }
+
+                try
+                {
+                    ZDO zdo = found[0];
+                    Vector3 target = new Vector3(spawn.x, PointY(spawn), spawn.z);
+                    zdo.SetPosition(target);
+                    ZdoAccess.SetRotation(zdo, new Vector3(0f, spawn.rotationY, 0f));
+                    zdo.Persistent = true;
+                    zdo.Distant = false;
+                    zdo.Set(RpIdKey, pair.Key);
+                    zdo.Set(ClanKey, npc.clan ?? "");
+                    zdo.Set(RoleKey, npc.role ?? "");
+                    if (npc.livingNorsemen != null)
+                        zdo.Set(ProfessionKey, npc.livingNorsemen.profession ?? "");
+                    ApplyLivingNorsemenZdoData(zdo, npc);
+
+                    bool needsRuntimePlacement = placement.runtime && !spawn.baked;
+                    zdo.Set(NpcPlacement.PlacedKey, !needsRuntimePlacement);
+                    zdo.Set(NpcPlacement.FailsKey, 0);
+                    zdo.Set(NpcPlacement.GaveUpKey, false);
+                    if (npc.behavior != null && npc.behavior.isStatic)
+                        zdo.Set("NorsemanNPC_StaticApplied", false);
+
+                    Viking viking;
+                    if (loaded.TryGetValue(zdo, out viking) && viking != null)
+                    {
+                        ZNetView view = viking.GetComponent<ZNetView>();
+                        if (view != null && view.IsValid())
+                        {
+                            view.ClaimOwnership();
+                            if (view.IsOwner())
+                            {
+                                NpcPlacement.Move(viking, zdo, target);
+                                viking.transform.rotation = Quaternion.Euler(0f, spawn.rotationY, 0f);
+                                RefreshLivingNorsemenTargets(viking, npc);
+                                if (needsRuntimePlacement)
+                                    StartCoroutine(NpcPlacement.PlaceWhenReady(viking, view, npc, placement));
+                                else
+                                    ApplyStaticBehavior(viking, zdo, npc);
+                            }
+                            else
+                            {
+                                StartCoroutine(RelocateLoadedNpcWhenOwner(viking, view, npc, target,
+                                    spawn.rotationY, needsRuntimePlacement, placement));
+                            }
+                            queuedLoaded++;
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(spawn.buildingId))
+                        buildingLinked++;
+                    moved++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    _log.LogError($"[{pair.Key}] relocation failed: {ex.Message}");
+                }
+
+                processed++;
+                if (processed % 8 == 0)
+                    yield return null;
+            }
+
+            NpcLifecycle.MarkEverSpawned();
+            _log.LogInfo($"relocate_rp_npcs: {moved} existing NPC ZDO(s) updated from database targets; " +
+                         $"building-linked={buildingLinked}, loaded reposition queued={queuedLoaded}, " +
+                         $"missing={missing}, duplicate IDs skipped={duplicates}, failed={failed}.");
+            if (buildingLinked == 0)
+                _log.LogWarning("The loaded database has no spawn buildingId values; it can relocate by coordinates, but load the generated assigned database to confirm building IDs.");
+            if (Player.m_localPlayer != null)
+                Player.m_localPlayer.Message(MessageHud.MessageType.TopLeft,
+                    $"Relocation terminée : {moved} déplacé(s), {missing} manquant(s), {duplicates} doublon(s), {failed} erreur(s). Voir BepInEx/LogOutput.log.");
+            }
+            finally
+            {
+                _rpRelocationRunning = false;
+            }
+        }
+
+        private IEnumerator RelocateLoadedNpcWhenOwner(
+            Viking viking, ZNetView view, NpcDefinition npc, Vector3 target, float rotationY,
+            bool needsRuntimePlacement, PlacementSettings placement)
+        {
+            for (int attempt = 0; attempt < 40; attempt++)
+            {
+                if (viking == null || view == null || !view.IsValid())
+                    yield break;
+                if (view.IsOwner())
+                    break;
+                view.ClaimOwnership();
+                yield return new WaitForSeconds(0.25f);
+            }
+
+            if (viking == null || view == null || !view.IsValid() || !view.IsOwner())
+                yield break;
+            ZDO zdo = view.GetZDO();
+            if (zdo == null)
+                yield break;
+
+            NpcPlacement.Move(viking, zdo, target);
+            viking.transform.rotation = Quaternion.Euler(0f, rotationY, 0f);
+            RefreshLivingNorsemenTargets(viking, npc);
+            if (needsRuntimePlacement)
+            {
+                yield return NpcPlacement.PlaceWhenReady(viking, view, npc, placement);
+                yield break;
+            }
+            ApplyStaticBehavior(viking, zdo, npc);
+        }
+
+        private void RefreshLivingNorsemenTargets(Viking viking, NpcDefinition npc)
+        {
+            try
+            {
+                Type livingType = AccessTools.TypeByName("LivingNorsemen.LivingNorseman");
+                if (livingType == null || viking == null || npc == null)
+                    return;
+                Component living = viking.GetComponent(livingType);
+                if (living == null)
+                    return;
+
+                SpawnPosition home = npc.locations != null ? npc.locations.home : null;
+                SpawnPosition work = npc.locations != null ? npc.locations.work : null;
+                SpawnPosition patrol = npc.locations != null ? npc.locations.patrolPointB : null;
+                bool isStatic = npc.behavior != null && npc.behavior.isStatic;
+                bool hasHome = !isStatic && home != null && home.enabled;
+                bool hasWork = !isStatic && work != null && work.enabled;
+                bool hasPatrol = !isStatic && patrol != null && patrol.enabled;
+
+                SetRuntimeProperty(livingType, living, "HasHome", hasHome);
+                SetRuntimeProperty(livingType, living, "HomePosition",
+                    hasHome ? new Vector3(home.x, PointY(home), home.z) : Vector3.zero);
+                SetRuntimeProperty(livingType, living, "HasWorkPosition", hasWork);
+                SetRuntimeProperty(livingType, living, "WorkPosition",
+                    hasWork ? new Vector3(work.x, PointY(work), work.z) : Vector3.zero);
+                SetRuntimeProperty(livingType, living, "HasPatrolPointB", hasPatrol);
+                SetRuntimeProperty(livingType, living, "PatrolPointB",
+                    hasPatrol ? new Vector3(patrol.x, PointY(patrol), patrol.z) : Vector3.zero);
+                SetRuntimeProperty(livingType, living, "AssignedBed", null);
+
+                // Cancel a route cached against the old city coordinates. The component
+                // will choose its next action from the updated home/work properties.
+                MethodInfo issueCommand = livingType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                    .FirstOrDefault(m => m.Name == "IssueCommand" && m.GetParameters().Length == 1 &&
+                                         m.GetParameters()[0].ParameterType.IsEnum);
+                if (issueCommand != null)
+                    issueCommand.Invoke(living, new[] { Enum.Parse(issueCommand.GetParameters()[0].ParameterType, "None") });
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning("Could not refresh cached LivingNorsemen targets after RP NPC relocation: " + ex.Message);
+            }
+        }
+
+        private static void SetRuntimeProperty(Type type, object target, string name, object value)
+        {
+            PropertyInfo property = type.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            MethodInfo setter = property != null ? property.GetSetMethod(true) : null;
+            if (setter != null)
+                setter.Invoke(target, new[] { value });
+        }
+
         private static readonly HashSet<string> ReportedPrefabs = new HashSet<string>();
         private bool SpawnNpcZdo(string id, NpcDefinition npc)
         {
@@ -644,7 +1032,8 @@ namespace NorsemanNpcRp
             ApplyLivingNorsemenZdoData(zdo, npc);
             _log.LogInfo(
                 $"[{id}] ZDO created: prefab={npc.prefab}, " +
-                $"position={position}, persistent={zdo.Persistent} (prefab default {prefabView.m_persistent})");
+                $"position={position}, building={p.buildingId ?? "(none)"}, spawn={p.spawnId ?? "(none)"}, " +
+                $"persistent={zdo.Persistent} (prefab default {prefabView.m_persistent})");
 
             return true;
         }
@@ -660,32 +1049,39 @@ namespace NorsemanNpcRp
         }
         private void ApplyLivingNorsemenZdoData(ZDO zdo, NpcDefinition npc)
         {
-            if (npc.locations == null)
+            if (zdo == null || npc == null)
                 return;
-            // Static NPCs stay at their post: no routine data for LivingNorsemen.
-            if (npc.behavior != null && npc.behavior.isStatic)
-                return;
-            if (npc.locations.home != null && npc.locations.home.enabled)
+
+            SpawnPosition home = npc.locations != null ? npc.locations.home : null;
+            SpawnPosition work = npc.locations != null ? npc.locations.work : null;
+            SpawnPosition patrol = npc.locations != null ? npc.locations.patrolPointB : null;
+            bool isStatic = npc.behavior != null && npc.behavior.isStatic;
+            bool hasHome = !isStatic && home != null && home.enabled;
+            bool hasWork = !isStatic && work != null && work.enabled;
+            bool hasPatrol = !isStatic && patrol != null && patrol.enabled;
+
+            // Explicitly clear old targets when a new database removes or disables one.
+            zdo.Set("LivingNorsemen_HasHome", hasHome);
+            zdo.Set("LivingNorsemen_HasWork", hasWork);
+            zdo.Set("LivingNorsemen_HasPatrolPointB", hasPatrol);
+            if (hasHome)
             {
-                zdo.Set("LivingNorsemen_HasHome", true);
-                zdo.Set("LivingNorsemen_HomeX", npc.locations.home.x);
-                zdo.Set("LivingNorsemen_HomeY", PointY(npc.locations.home));
-                zdo.Set("LivingNorsemen_HomeZ", npc.locations.home.z);
+                zdo.Set("LivingNorsemen_HomeX", home.x);
+                zdo.Set("LivingNorsemen_HomeY", PointY(home));
+                zdo.Set("LivingNorsemen_HomeZ", home.z);
             }
 
-            if (npc.locations.work != null && npc.locations.work.enabled)
+            if (hasWork)
             {
-                zdo.Set("LivingNorsemen_HasWork", true);
-                zdo.Set("LivingNorsemen_WorkX", npc.locations.work.x);
-                zdo.Set("LivingNorsemen_WorkY", PointY(npc.locations.work));
-                zdo.Set("LivingNorsemen_WorkZ", npc.locations.work.z);
+                zdo.Set("LivingNorsemen_WorkX", work.x);
+                zdo.Set("LivingNorsemen_WorkY", PointY(work));
+                zdo.Set("LivingNorsemen_WorkZ", work.z);
             }
-            if (npc.locations.patrolPointB != null && npc.locations.patrolPointB.enabled)
+            if (hasPatrol)
             {
-                zdo.Set("LivingNorsemen_HasPatrolPointB", true);
-                zdo.Set("LivingNorsemen_PatrolPointBX", npc.locations.patrolPointB.x);
-                zdo.Set("LivingNorsemen_PatrolPointBY", PointY(npc.locations.patrolPointB));
-                zdo.Set("LivingNorsemen_PatrolPointBZ", npc.locations.patrolPointB.z);
+                zdo.Set("LivingNorsemen_PatrolPointBX", patrol.x);
+                zdo.Set("LivingNorsemen_PatrolPointBY", PointY(patrol));
+                zdo.Set("LivingNorsemen_PatrolPointBZ", patrol.z);
             }
         }
         private void ApplyStaticBehavior(Viking viking, ZDO zdo, NpcDefinition npc)
@@ -738,7 +1134,7 @@ namespace NorsemanNpcRp
             Dictionary<string, List<ZDO>> map = new Dictionary<string, List<ZDO>>(StringComparer.OrdinalIgnoreCase);
             if (ZDOMan.instance == null)
                 return map;
-            foreach (ZDO zdo in ZdoAccess.All())
+            foreach (ZDO zdo in ZdoAccess.AllCached())
             {
                 if (zdo == null || !zdo.IsValid())
                     continue;
@@ -765,7 +1161,7 @@ namespace NorsemanNpcRp
         {
             if (ZDOMan.instance == null)
                 return null;
-            foreach (ZDO zdo in ZdoAccess.All())
+            foreach (ZDO zdo in ZdoAccess.AllCached())
             {
                 if (zdo == null || !zdo.IsValid())
                     continue;
@@ -899,7 +1295,31 @@ namespace NorsemanNpcRp
         {
             if (Instance == null || __instance == null)
                 return;
-            Instance.ApplyToViking(__instance);
+            Instance.QueueVikingApply(__instance);
+        }
+        private void QueueVikingApply(Viking viking)
+        {
+            if (viking == null) return;
+            ZNetView nview = viking.GetComponent<ZNetView>();
+            if (nview == null) return;
+            ZDO zdo = nview.GetZDO();
+            if (zdo == null || string.IsNullOrEmpty(zdo.GetString(RpIdKey, ""))) return;
+            if (_queuedVikingApplies.Add(viking))
+                _pendingVikingApplies.Enqueue(viking);
+        }
+        private void ProcessPendingVikingApplies()
+        {
+            if (_pendingVikingApplies.Count == 0) return;
+            float deadline = Time.realtimeSinceStartup + VikingApplyBudgetSeconds;
+            int processed = 0;
+            while (_pendingVikingApplies.Count > 0 && processed < MaxVikingAppliesPerFrame)
+            {
+                Viking viking = _pendingVikingApplies.Dequeue();
+                _queuedVikingApplies.Remove(viking);
+                processed++;
+                if (viking != null) ApplyToViking(viking);
+                if (Time.realtimeSinceStartup >= deadline) break;
+            }
         }
         private void ApplyToViking(Viking viking)
         {
@@ -964,6 +1384,9 @@ namespace NorsemanNpcRp
                 // Story stages / faction changes still re-evaluated periodically.
                 StartCoroutine(ReapplyStageLater(viking, npc));
                 PopulationManager.AttachWanderer(viking, nview, zdo, npc, id);
+                // Ambiance : errance locale autour du spawn, facing vers le joueur,
+                // franchissement des escaliers (quetes d'escorte).
+                RpNpcAmbient.Register(viking, npc);
                 if (_database.settings.debug)
                     _log.LogInfo(
                         $"[{id}] applied: name='{npc.identity.name}', " +
@@ -999,10 +1422,12 @@ namespace NorsemanNpcRp
             if (ai == null)
                 return;
 
-            bool hostile = ReputationManager.GuardsHostile(npc);
-            bool m = InvokeEnumSetter(ai, "SetMovement", "Guard");
+            bool hostile = ReputationManager.GuardsHostile(npc) || RpNpcCombat.IsProvoked(viking);
+            // En mode Guard, l'IA Norsemen interdit a un PNJ tampon de venir au
+            // contact : un garde hostile doit patrouiller pour pouvoir charger.
             bool rounds = Pvp.GuardRounds != null && Pvp.GuardRounds.Value && npc.behavior != null && !npc.behavior.isStatic &&
                           npc.locations != null && npc.locations.patrolPointB != null && npc.locations.patrolPointB.enabled;
+            bool m = InvokeEnumSetter(ai, "SetMovement", (hostile || rounds) ? "Patrol" : "Guard");
             bool e = InvokeEnumSetter(ai, "SetEmotion", (hostile || rounds) ? "Aggressive" : "Passive");
 
             if (!_guardApiLogged && _database != null && _database.settings.debug)
@@ -1090,7 +1515,7 @@ namespace NorsemanNpcRp
                 Inventory inv = viking.GetInventory();
                 if (inv == null || inv.NrOfItems() > 0)
                     return;
-                _log.LogInfo($"[{npc.identity.name}] inventory empty after reload: equipment re-applied.");
+                _log.LogDebug($"[{npc.identity.name}] inventory empty after reload: equipment re-applied.");
             }
             List<string> itemNames = new List<string>();
             if (set.weapons != null) itemNames.AddRange(set.weapons);
@@ -1121,7 +1546,7 @@ namespace NorsemanNpcRp
             }
             viking.EquipItems();
             zdo.Set(EquipmentAppliedKey, true);
-            _log.LogInfo(
+            _log.LogDebug(
                 $"[{npc.identity.name}] equipment set '{npc.equipmentSet}' applied.");
         }
         // ---------------------------------------------------------------------
@@ -1134,9 +1559,24 @@ namespace NorsemanNpcRp
         /// (Formerly ReapplyDialogueLater: the dialogue-field mapping was removed —
         /// dialogues now come exclusively from the RP database via NpcTalk.)
         /// </summary>
+        /// <summary>Retablit la posture normale d'un garde (apres une provocation).</summary>
+        internal void RestoreGuardPosture(Viking viking)
+        {
+            try
+            {
+                if (viking == null) return;
+                NpcDefinition npc = ReputationManager.NpcOfViking(viking);
+                if (npc != null) ApplyGuardBehaviour(viking, npc);
+            }
+            catch { }
+        }
+
         private System.Collections.IEnumerator ReapplyStageLater(Viking viking, NpcDefinition npc)
         {
-            yield return new WaitForSeconds(2f);
+            // The first pass is needed after component Awake has completed.
+            // Randomize it so a zone full of RP Vikings does not reapply all
+            // factions and guard settings on the same frame two seconds later.
+            yield return new WaitForSeconds(UnityEngine.Random.Range(2f, 5f));
             string last = null;
             while (viking != null)
             {
@@ -1149,7 +1589,7 @@ namespace NorsemanNpcRp
                     ApplyGuardBehaviour(viking, npc);
                     last = signature;
                 }
-                yield return new WaitForSeconds(15f);
+                yield return new WaitForSeconds(UnityEngine.Random.Range(13f, 17f));
             }
         }
         internal DialogueSetDefinition ResolveDialogueSet(NpcDefinition npc)
@@ -1364,6 +1804,21 @@ namespace NorsemanNpcRp
                 },
                 adminOnly: true);
             new NorseCommand(
+                "relocate_rp_npcs",
+                "Move existing named RP NPCs to their loaded database spawn points.",
+                args =>
+                {
+                    bool started = RelocateConfiguredNPCs();
+                    if (Player.m_localPlayer != null)
+                        Player.m_localPlayer.Message(
+                            MessageHud.MessageType.TopLeft,
+                            started
+                                ? "Norseman-NPC-RP: relocation started; progress and result will appear in the server log."
+                                : "Norseman-NPC-RP: relocation not started; check server/admin status and server log.");
+                    return true;
+                },
+                adminOnly: true);
+            new NorseCommand(
                 "rp_set_point",
                 "Save your position as an NPC point: rp_set_point NPC-001 home|work|patrolB|spawn",
                 args =>
@@ -1568,6 +2023,22 @@ namespace NorsemanNpcRp
                     return true;
                 },
                 adminOnly: true);
+            new NorseCommand(
+                "rp_perf",
+                "CPU diagnostics: rp_perf on|off — measures LivingNorseman.Update and VikingAI.UpdateAI for 5-second windows.",
+                args =>
+                {
+                    string[] a = CmdArgs(args.Args, "rp_perf");
+                    string sub = a.Length > 1 ? a[1].ToLowerInvariant() : "";
+                    if (sub == "on") RpPerfStats.SetEnabled(true);
+                    else if (sub == "off") RpPerfStats.SetEnabled(false);
+                    if (Player.m_localPlayer != null)
+                        Player.m_localPlayer.Message(MessageHud.MessageType.TopLeft,
+                            $"rp_perf: {(RpPerfStats.Enabled ? "ON" : "OFF")} (read console)");
+                    _log.LogInfo($"rp_perf {(RpPerfStats.Enabled ? "enabled" : "disabled")}.");
+                    return true;
+                },
+                adminOnly: true);
         }
 
         private static void LogLocalNpcLoad()
@@ -1760,6 +2231,9 @@ namespace NorsemanNpcRp
             public float z;
             public float rotationY;
             public bool baked;   // true = position verified on the real world by rp_scan
+            public string buildingId;
+            public string spawnId;
+            public string precision;
         }
         [Serializable]
         public sealed class BehaviorDefinition
@@ -1808,6 +2282,43 @@ namespace NorsemanNpcRp
                 if (z != null) list.Add(z);
             }
             return list;
+        }
+
+        /// <summary>Returns the live world ZDO dictionary so large maintenance scans can be spread across frames.</summary>
+        internal static System.Collections.IDictionary GetObjectsById()
+        {
+            if (ZDOMan.instance == null) return null;
+            if (ObjectsById == null) { Warn("ZDOMan.m_objectsByID"); return null; }
+            return ObjectsById.GetValue(ZDOMan.instance) as System.Collections.IDictionary;
+        }
+
+        /// <summary>Copies world ZDO references in one uninterrupted main-thread operation.</summary>
+        internal static ZDO[] Snapshot()
+        {
+            System.Collections.IDictionary dict = GetObjectsById();
+            if (dict == null) return null;
+            ZDO[] snapshot = new ZDO[dict.Count];
+            dict.Values.CopyTo(snapshot, 0);
+            return snapshot;
+        }
+
+        // Pool partagé : un seul balayage mondial par fenêtre de TTL, invalidé dès que le
+        // nombre de ZDO en mémoire change (zone chargée/déchargée, NPC créé/détruit).
+        // Utilisé par les routines périodiques (recensement, reconcile, respawn, recherche
+        // par id) : au lieu de N scans complets du monde, au plus un par fenêtre.
+        private static List<ZDO> _snap;
+        private static int _snapCount = -1;
+        private static float _snapAt;
+        internal static List<ZDO> AllCached(float ttlSeconds = 10f)
+        {
+            if (ZDOMan.instance == null) return _snap = new List<ZDO>();
+            System.Collections.IDictionary dict = ObjectsById != null ? ObjectsById.GetValue(ZDOMan.instance) as System.Collections.IDictionary : null;
+            int count = dict != null ? dict.Count : -1;
+            if (_snap != null && count >= 0 && count == _snapCount && Time.time - _snapAt < ttlSeconds) return _snap;
+            _snap = All();
+            _snapCount = count;
+            _snapAt = Time.time;
+            return _snap;
         }
 
         internal static void SetPrefab(ZDO zdo, int hash)
@@ -2550,7 +3061,7 @@ namespace NorsemanNpcRp
             return ws.playerCareer.TryGetValue(playerName ?? "", out c) && !string.IsNullOrEmpty(c) ? c : DefaultCareer;
         }
 
-        private static string RepFactionOf(ManagerNPCRP.NpcDefinition npc)
+        internal static string RepFactionOf(ManagerNPCRP.NpcDefinition npc)
         {
             return !string.IsNullOrEmpty(npc.repFaction) ? npc.repFaction : npc.faction;
         }
@@ -4160,7 +4671,7 @@ namespace NorsemanNpcRp
 
         internal static void ClearNpcCache() { NpcCache.Clear(); }
 
-        private static ManagerNPCRP.NpcDefinition NpcOfViking(Viking v)
+        internal static ManagerNPCRP.NpcDefinition NpcOfViking(Viking v)
         {
             int key = v.GetInstanceID();
             ManagerNPCRP.NpcDefinition npc;
@@ -4185,6 +4696,14 @@ namespace NorsemanNpcRp
         // Harmony postfix on BaseAI.IsEnemy(Character, Character): decided PER PLAYER, on whichever client owns the AI.
         internal static void IsEnemyPostfix(Character __0, Character __1, ref bool __result)
         {
+            // Cas particulier : un garde provoque. On tranche explicitement, pour
+            // pouvoir aussi declarer NON ennemi un joueur allie du meme clan.
+            try
+            {
+                int verdict = RpNpcCombat.ResolveEnemy(__0, __1);
+                if (verdict >= 0) { __result = verdict == 0; return; }
+            }
+            catch { }
             if (__result) return;
             try
             {
@@ -4614,6 +5133,8 @@ namespace NorsemanNpcRp
         {
             ManagerNPCRP plugin = ManagerNPCRP.Instance;
             ReputationSettings rep = plugin.Database.reputation;
+            // Le PNJ se tourne vers le joueur pendant la conversation.
+            RpNpcAmbient.FacePlayer(v, lp, RpNpcAmbient.FaceSeconds);
             // Killed-and-respawned NPC, or a clan hostile to the company: no conversation.
             if (ReputationManager.IsRefusing(id, npc.clan))
             {
@@ -5145,6 +5666,8 @@ namespace NorsemanNpcRp
             InitMasks();
             if (cfg == null)
                 cfg = new PlacementSettings();
+            if (float.IsNaN(cfg.minSpacing) || float.IsInfinity(cfg.minSpacing) || cfg.minSpacing < 1.6f)
+                cfg = WithMinimumSpacing(cfg, 1.6f);
 
             float water = ZoneSystem.instance != null ? ZoneSystem.instance.m_waterLevel : 30f;
 
@@ -5261,6 +5784,17 @@ namespace NorsemanNpcRp
             return true;
         }
         // ------------------------------------------------------------------ runtime
+        private static PlacementSettings WithMinimumSpacing(PlacementSettings c, float spacing)
+        {
+            return new PlacementSettings
+            {
+                runtime = c.runtime, maxSearchRadius = c.maxSearchRadius, ringStep = c.ringStep,
+                minSpacing = spacing, minWaterClearance = c.minWaterClearance,
+                maxSlopeDegrees = c.maxSlopeDegrees, preferOpenSky = c.preferOpenSky,
+                coveredPenalty = c.coveredPenalty, scanMaxPlayerDistance = c.scanMaxPlayerDistance,
+                maxAttempts = c.maxAttempts, fallbackRadiusFactor = c.fallbackRadiusFactor
+            };
+        }
         private static PlacementSettings Widen(PlacementSettings c)
         {
             return new PlacementSettings
@@ -5297,14 +5831,22 @@ namespace NorsemanNpcRp
         }
         private static PlacementResult TrySolve(Viking viking, ManagerNPCRP.NpcDefinition npc, PlacementSettings cfg)
         {
+            ManagerNPCRP.SpawnPosition spawn = npc != null && npc.locations != null ? npc.locations.spawn : null;
+            Vector3 anchor = spawn != null && spawn.enabled
+                ? new Vector3(spawn.x, spawn.y, spawn.z)
+                : viking.transform.position;
             List<Vector3> others = new List<Vector3>();
             foreach (Character ch in Character.GetAllCharacters())
             {
-                if (ch != null && ch != viking &&
-                    Vector3.Distance(ch.transform.position, viking.transform.position) < 40f)
+                if (ch == null || ch == viking) continue;
+                float dx = ch.transform.position.x - anchor.x;
+                float dz = ch.transform.position.z - anchor.z;
+                if (dx * dx + dz * dz < 40f * 40f)
                     others.Add(ch.transform.position);
             }
-            PlacementResult first = Solve(viking.transform.position, cfg, others, viking.transform, true);
+            // The database spawn is the anchor. Using the old transform here kept
+            // migrated NPCs around their former city position after a DB reload.
+            PlacementResult first = Solve(anchor, cfg, others, viking.transform, true);
             if (first.found || first.zoneNotReady) return first;
             // Second chance: wider search around the configured spawn, then around home.
             PlacementSettings wide = Widen(cfg);
@@ -5333,6 +5875,13 @@ namespace NorsemanNpcRp
             {
                 if (viking == null || nview == null || !nview.IsValid()) yield break;
 
+                if (!nview.IsOwner())
+                {
+                    nview.ClaimOwnership();
+                    yield return new WaitForSeconds(0.5f);
+                    continue;
+                }
+
                 PlacementResult r = TrySolve(viking, npc, cfg);
                 if (r.zoneNotReady)
                 {
@@ -5341,7 +5890,7 @@ namespace NorsemanNpcRp
                 }
 
                 ZDO zdo = nview.GetZDO();
-                if (zdo == null || !nview.IsOwner()) yield break;
+                if (zdo == null) yield break;
 
                 if (r.found)
                 {
@@ -5788,7 +6337,7 @@ namespace NorsemanNpcRp
                 if (n.identity != null && n.identity.name != null) c.names.Add(n.identity.name);
             }
 
-            foreach (ZDO zdo in ZdoAccess.All())
+            foreach (ZDO zdo in ZdoAccess.AllCached())
             {
                 if (zdo == null || !zdo.IsValid() || !zdo.GetBool(GenKey, false))
                     continue;
@@ -6289,9 +6838,10 @@ namespace NorsemanNpcRp
         }
         private void SetTarget(Vector3 p, ZDO zdo)
         {
-            // Real walkable spot when the zone is loaded; otherwise the height estimate.
-            PlacementResult r = NpcPlacement.Solve(p, new PlacementSettings { maxSearchRadius = 8f }, null, transform, true);
-            Vector3 point = r.found ? r.position : new Vector3(p.x, ManagerNPCRP.ResolveGroundHeight(p), p.z);
+            // Routine simple : pas de recherche de placement complète (NpcPlacement.Solve
+            // échantillonne sol/pente/eau à chaque errance). La hauteur de sol suffit :
+            // la cible reste dans le rayon d'errance de la ville (terrain déjà validé).
+            Vector3 point = new Vector3(p.x, ManagerNPCRP.ResolveGroundHeight(p), p.z);
             // BaseAI.SetPatrolPoint(Vector3) when available, else write the ZDO fields the AI reads.
             MethodInfo m = typeof(BaseAI).GetMethod("SetPatrolPoint", new[] { typeof(Vector3) });
             if (m != null)
@@ -6545,6 +7095,7 @@ namespace NorsemanNpcRp
                 CheckItemCatalog(plugin);
                 BuildCareerQuests(plugin, ql);
                 Ordered.Sort((a, b) => a.chain != b.chain ? string.CompareOrdinal(a.chain, b.chain) : a.order.CompareTo(b.order));
+                RebuildHotPaths();
                 plugin.Log.LogInfo("[QUEST] " + Ordered.Count + " quest(s) loaded, " + bad + " problem(s), chains: " + string.Join(", ", Chains.Keys.ToArray()));
             }
             catch (Exception ex) { plugin.Log.LogError("[QUEST] Load failed: " + ex); }
@@ -6765,6 +7316,7 @@ namespace NorsemanNpcRp
             }
             string res = "prefab check: " + ok + " quest(s) OK, " + bad + " with unknown references";
             ManagerNPCRP.Instance.Log.LogInfo("[QUEST] " + res);
+            RebuildHotPaths();   // le check peut (dés)activer des quêtes à runtime
             return res;
         }
 
@@ -7202,7 +7754,7 @@ namespace NorsemanNpcRp
             Player lp = Player.m_localPlayer;
             if (lp == null || _busy || Time.time < _nextCompletionTick) return;
             _nextCompletionTick = Time.time + 1f;
-            foreach (QDef q in new List<QDef>(Ordered))
+            foreach (QDef q in _orderedSafe)
             {
                 if (q.disabled != null) continue;
                 string why;
@@ -7212,9 +7764,10 @@ namespace NorsemanNpcRp
                     continue;
                 }
                 if (!IsActive(lp, q.id)) continue;
-                SyncObjectiveFlags(lp, q);
-                NotifyObjectives(lp, q);
-                if (!AllDone(lp, q, Prog(lp, q.id))) { ReadySeen.Remove(q.id); continue; }
+                Dictionary<string, int> prog = Prog(lp, q.id);   // un seul parse partagé par les 3 appels
+                SyncObjectiveFlags(lp, q, prog);
+                NotifyObjectives(lp, q, prog);
+                if (!AllDone(lp, q, prog)) { ReadySeen.Remove(q.id); continue; }
                 if (q.journal && CareerAutoComplete)
                 {
                     string line; string err = TurnIn(lp, q, null, out line);
@@ -7227,10 +7780,9 @@ namespace NorsemanNpcRp
         }
 
         /// <summary>An objective validated in game sets its world story flag (unlocks dialogues, feeds the other quests).</summary>
-        private static void SyncObjectiveFlags(Player lp, QDef q)
+        private static void SyncObjectiveFlags(Player lp, QDef q, Dictionary<string, int> prog)
         {
             if (!q.career) return;
-            Dictionary<string, int> prog = Prog(lp, q.id);
             foreach (QObjective o in q.objectives)
             {
                 if (string.IsNullOrEmpty(o.flag) || DialogueStages.FlagOn(o.flag)) continue;
@@ -7240,9 +7792,8 @@ namespace NorsemanNpcRp
         }
 
         /// <summary>Tells the player when an objective gets validated (story flag set by the game master, a conversation...).</summary>
-        private static void NotifyObjectives(Player lp, QDef q)
+        private static void NotifyObjectives(Player lp, QDef q, Dictionary<string, int> prog)
         {
-            Dictionary<string, int> prog = Prog(lp, q.id);
             int done = 0;
             List<QObjective> fresh = new List<QObjective>();
             foreach (QObjective o in q.objectives)
@@ -7653,6 +8204,45 @@ namespace NorsemanNpcRp
         private const string EscortByKey = "RP_EscortBy";   // spec P4 : qui tient le PNJ (ZDOID du joueur)
         private const string QuestActiveKey = "RP_QActive"; // spec P4 : quêtes actives publiées dans le ZDO joueur
         private static float _nextEscort;
+        private static float _nextOrphanEscortSweep;
+
+        // Perf : listes pré-calculées au chargement pour éviter de balayer les ~538 quêtes
+        // (et tous les personnages) à chaque tick 1 s. Reconstruites par RebuildHotPaths().
+        private static List<QDef> _orderedSafe = new List<QDef>();
+        private static List<QDef> _visitQuests = new List<QDef>();
+        private static List<KeyValuePair<QDef, QObjective>> _escortObjectives = new List<KeyValuePair<QDef, QObjective>>();
+        private static void RebuildHotPaths()
+        {
+            _orderedSafe = new List<QDef>(Ordered);
+            _visitQuests = new List<QDef>();
+            _escortObjectives = new List<KeyValuePair<QDef, QObjective>>();
+            foreach (QDef q in _orderedSafe)
+            {
+                if (q.disabled != null) continue;
+                bool hasVisit = false;
+                foreach (QObjective o in q.objectives)
+                {
+                    if (o.type == "escort") _escortObjectives.Add(new KeyValuePair<QDef, QObjective>(q, o));
+                    else if (o.type == "visit") hasVisit = true;
+                }
+                if (hasVisit) _visitQuests.Add(q);
+            }
+        }
+
+        /// <summary>Un seul scan des personnages par tick (au lieu d'un scan par objectif d'escorte).</summary>
+        private static Dictionary<string, Viking> ScanVikingsById()
+        {
+            Dictionary<string, Viking> d = new Dictionary<string, Viking>(StringComparer.OrdinalIgnoreCase);
+            foreach (Character c in Character.GetAllCharacters())
+            {
+                Viking v = c as Viking;
+                if (v == null || v.IsDead()) continue;
+                string id = ReputationManager.IdOf(v);
+                if (id.Length == 0 || d.ContainsKey(id)) continue;
+                d[id] = v;
+            }
+            return d;
+        }
 
         /// <summary>True while a player escorts this NPC (or just finished doing so): the NPC stops wandering.</summary>
         internal static bool IsEscorted(ZDO zdo)
@@ -7684,7 +8274,7 @@ namespace NorsemanNpcRp
                 ZDO pz = pv.GetZDO();
                 if (pz == null) return;
                 List<string> act = new List<string>();
-                foreach (QDef q in Ordered)
+                foreach (QDef q in _orderedSafe)
                     if (q.disabled == null && IsActive(lp, q.id)) act.Add(q.id);
                 string pub = act.Count > 0 ? string.Join(",", act.ToArray()) : "";
                 if (pz.GetString(QuestActiveKey, "") != pub) pz.Set(QuestActiveKey, pub);
@@ -7745,6 +8335,9 @@ namespace NorsemanNpcRp
             if (z == null) return;
             z.Set(EscortAtKey, (long)(ZNet.instance.GetTimeSeconds() + extraSeconds));
             z.Set(EscortByKey, follow && extraSeconds >= 0.0 ? lp.GetPlayerID() : 0L);
+            // Ambiance : en escorte, le PNJ suit le joueur meme quand le navmesh
+            // n'a pas de chemin (escaliers des villes).
+            RpNpcAmbient.SetEscort(v, follow ? lp : null);
             if (!nv.IsOwner()) return;
             try
             {
@@ -7766,6 +8359,32 @@ namespace NorsemanNpcRp
             HoldNpc(v, lp, true, 0.0);
             lp.Message(MessageHud.MessageType.Center, NpcName(o.npc) + " vous suit.");
             lp.Message(MessageHud.MessageType.TopLeft, q.name + " : " + o.text);
+        }
+
+        /// <summary>
+        /// Inter-city escort destinations follow the current hand-in NPC position.
+        /// Their stored x/z values predate the Utopia building reassignment and can
+        /// otherwise point kilometres away. Local depot escorts keep their authored point.
+        /// </summary>
+        private static Vector3 EscortDestination(QDef q, QObjective o, Dictionary<string, Viking> scan)
+        {
+            Vector3 destination = new Vector3(o.x, o.y, o.z);
+            if (q == null || !string.Equals(q.chain, "travel_escort", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrEmpty(q.turnIn))
+                return destination;
+
+            Viking target;
+            if (scan != null && scan.TryGetValue(q.turnIn, out target) && target != null)
+                return target.transform.position;
+
+            ManagerNPCRP plugin = ManagerNPCRP.Instance;
+            ManagerNPCRP.NpcDefinition targetDefinition;
+            ManagerNPCRP.SpawnPosition spawn = plugin != null && plugin.Npcs.TryGetValue(q.turnIn, out targetDefinition) &&
+                                               targetDefinition != null && targetDefinition.locations != null
+                ? targetDefinition.locations.spawn : null;
+            if (spawn != null && spawn.enabled)
+                return new Vector3(spawn.x, spawn.y, spawn.z);
+            return destination;
         }
 
         private static void ReleaseEscort(string key, QObjective o, Player lp)
@@ -7790,23 +8409,48 @@ namespace NorsemanNpcRp
             if (lp == null || Time.time < _nextEscort) return;
             _nextEscort = Time.time + 1.0f;
             PublishQuestState(lp);   // spec P4 : mon état de quête, visible par les autres clients
-            foreach (QDef q in new List<QDef>(Ordered))
+            if (_escortObjectives.Count == 0) return;
+
+            // La plupart des secondes, aucun joueur n'escorte personne. Évite alors
+            // le scan global des personnages ; garde un balayage lent pour récupérer
+            // un PNJ resté en suivi après un rechargement.
+            bool hasRelevantQuest = Escorts.Count > 0;
+            if (!hasRelevantQuest)
             {
-                if (q.disabled != null) continue;
-                foreach (QObjective o in q.objectives)
+                foreach (KeyValuePair<QDef, QObjective> eo in _escortObjectives)
                 {
-                    if (o.type != "escort") continue;
+                    if (eo.Key.disabled == null && IsActive(lp, eo.Key.id))
+                    {
+                        hasRelevantQuest = true;
+                        break;
+                    }
+                }
+            }
+            bool orphanSweep = Time.time >= _nextOrphanEscortSweep;
+            if (orphanSweep) _nextOrphanEscortSweep = Time.time + 30f;
+            if (!hasRelevantQuest && !orphanSweep) return;
+
+            // Un seul scan pour les objectifs réellement pertinents de ce tick.
+            Dictionary<string, Viking> scan = ScanVikingsById();
+            foreach (KeyValuePair<QDef, QObjective> eo in _escortObjectives)
+            {
+                QDef q = eo.Key; QObjective o = eo.Value;
+                {
+                    if (q.disabled != null) continue;   // désactivation possible à runtime (rp_quest_check)
                     string key = q.id + "|" + o.id;
-                    Viking v = FindNpc(o.npc);
                     EscortState es;
                     bool tracked = Escorts.TryGetValue(key, out es);
+                    bool active = IsActive(lp, q.id);
+                    if (!active && !tracked && !orphanSweep) continue;
+
+                    Viking v;
+                    if (scan != null && !string.IsNullOrEmpty(o.npc)) scan.TryGetValue(o.npc, out v); else v = null;
                     if (v == null)
                     {
                         // PNJ déchargé / détruit : échec après 20 s si c'était moi qui escortais
                         if (tracked && Time.time - es.lastSeen > 20f) FailEscort(lp, q, o, key, "a disparu");
                         continue;
                     }
-                    bool active = IsActive(lp, q.id);
 
                     if (!active)
                     {
@@ -7837,7 +8481,9 @@ namespace NorsemanNpcRp
                         float dp = Vector3.Distance(v.transform.position, lp.transform.position);
                         if (dp < 40f) es.lastNear = Time.time;
                         else if (Time.time - es.lastNear > 45f) { FailEscort(lp, q, o, key, "vous a perdu de vue"); continue; }
-                        float dx = v.transform.position.x - o.x, dz = v.transform.position.z - o.z;
+                        Vector3 destination = EscortDestination(q, o, scan);
+                        float dx = v.transform.position.x - destination.x;
+                        float dz = v.transform.position.z - destination.z;
                         if (dx * dx + dz * dz > o.radius * o.radius || dp > 30f) continue;
                         Dictionary<string, int> prog = Prog(lp, q.id);
                         prog[o.id] = 1;
@@ -7868,7 +8514,7 @@ namespace NorsemanNpcRp
             _nextTick = Time.time + 0.5f;
             if (!_prefabsChecked) CheckPrefabs(false);
             Vector3 pos = lp.transform.position;
-            foreach (QDef q in Ordered)
+            foreach (QDef q in _visitQuests)   // perf : seules les quêtes avec objectif visit (~32)
             {
                 if (q.disabled != null || !IsActive(lp, q.id)) continue;
                 Dictionary<string, int> prog = null; bool changed = false;
@@ -8973,6 +9619,7 @@ namespace NorsemanNpcRp
             {
                 case "Attack":
                 case "AttackSecondary":
+                case "SecondaryAttack":   // clic droit dans ce build (nom reel du jeu)
                 case "Block":
                 case "Use":
                     __result = false;
@@ -8991,6 +9638,7 @@ namespace NorsemanNpcRp
             {
                 case "Attack":
                 case "AttackSecondary":
+                case "SecondaryAttack":   // clic droit dans ce build (nom reel du jeu)
                 case "Block":
                 case "Use":
                     __result = false;
@@ -9042,11 +9690,12 @@ namespace NorsemanNpcRp
             PatchSafe(harmony, typeof(ZstOwnerSyncThrottle));
             PatchSafe(harmony, typeof(CharacterSyncVelocityThrottle));
             PatchSafe(harmony, typeof(VikingAiAwakeStaggerReal));
-            GuardThreatSharedScan.Apply(harmony);   // reflection : pas de ref dure à LivingNorsemen.dll
+            GuardThreatScanStagger.Apply(harmony);  // reflection : pas de ref dure à LivingNorsemen.dll
             PatchSafe(harmony, typeof(ZdoLongWriteDamp));
             // instrumentation : patchée aussi, mais inactive tant que
             // RpNetStats.Enabled == false
             PatchSafe(harmony, typeof(RpNetStats));
+            RpPerfStats.Apply(harmony);
         }
 
         private static void PatchSafe(Harmony harmony, System.Type type)
@@ -9063,18 +9712,66 @@ namespace NorsemanNpcRp
     internal static class RpNetKeys
     {
         internal const string RpIdKey = "NorsemanNPC_RP_ID";
+        private const string RpRoleKey = "NorsemanNPC_Role";
+        private const string RpProfessionKey = "NorsemanNPC_Profession";
+        private sealed class RpCache { internal bool initialized, isRp; internal float checkedAt; internal ZDO zdo; }
+        private static readonly ConditionalWeakTable<ZNetView, RpCache> Classification =
+            new ConditionalWeakTable<ZNetView, RpCache>();
 
         internal static bool IsRpNpc(ZNetView view)
         {
             if (view == null || !view.IsValid()) return false;
-            ZDO zdo = view.GetZDO();
-            if (zdo == null) return false;
-            // Un ZDO RP porte toujours l'identité persistante.
-            string id = zdo.GetString(RpIdKey, null);
-            return !string.IsNullOrEmpty(id);
+            ZDO zdo;
+            return TryGetRpZdo(view, out zdo);
         }
 
-        internal static float NearestPlayerDistance(Vector3 pos)
+        internal static bool IsGuardNpc(ZDO zdo)
+        {
+            if (zdo == null) return false;
+            string role = zdo.GetString(RpRoleKey, "");
+            string profession = zdo.GetString(RpProfessionKey, "");
+            return string.Equals(role, "Guard", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(role, "Soldier", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(role, "Watchman", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(profession, "Guard", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool TryGetRpZdo(ZNetView view, out ZDO zdo)
+        {
+            zdo = null;
+            if (view == null) return false;
+
+            RpCache cache;
+            bool cached = Classification.TryGetValue(view, out cache);
+            float now = Time.time;
+            if (cached && cache.initialized && cache.zdo != null &&
+                (cache.isRp || now < cache.checkedAt + 5f))
+            {
+                zdo = cache.zdo;
+                return cache.isRp;
+            }
+
+            zdo = view.GetZDO();
+            if (zdo == null) return false;
+            if (!cached)
+            {
+                cache = new RpCache();
+                Classification.Add(view, cache);
+            }
+
+            // Un PNJ reste classé sans nouvelle lecture du ZDO. Les objets ordinaires
+            // sont revérifiés après 5 s pour couvrir un marquage RP tardif au chargement.
+            if (cache.initialized && (cache.isRp || now < cache.checkedAt + 5f))
+                return cache.isRp;
+
+            cache.isRp = !string.IsNullOrEmpty(zdo.GetString(RpIdKey, null));
+            cache.initialized = true;
+            cache.checkedAt = now;
+            cache.zdo = zdo;
+            return cache.isRp;
+        }
+
+        internal static float NearestPlayerDistanceSquared(Vector3 pos)
         {
             float best = float.MaxValue;
             List<Player> players = Player.GetAllPlayers();
@@ -9082,7 +9779,7 @@ namespace NorsemanNpcRp
             {
                 Player p = players[i];
                 if (p == null) continue;
-                float d = Vector3.Distance(p.transform.position, pos);
+                float d = (p.transform.position - pos).sqrMagnitude;
                 if (d < best) best = d;
             }
             return best;
@@ -9108,9 +9805,9 @@ namespace NorsemanNpcRp
 
         private static float IntervalFor(Vector3 pos)
         {
-            float d = RpNetKeys.NearestPlayerDistance(pos);
-            if (d < 30f) return NearInterval;
-            if (d < 60f) return MidInterval;
+            float d2 = RpNetKeys.NearestPlayerDistanceSquared(pos);
+            if (d2 < 900f) return NearInterval;
+            if (d2 < 3600f) return MidInterval;
             return FarInterval;
         }
 
@@ -9120,11 +9817,16 @@ namespace NorsemanNpcRp
         {
             ZNetView nview = ___m_nview;
             if (nview == null || !nview.IsValid() || !nview.IsOwner()) return true;
-            if (!RpNetKeys.IsRpNpc(nview)) return true;
-
-            ZDO zdo = nview.GetZDO();
+            ZDO zdo;
+            if (!RpNetKeys.TryGetRpZdo(nview, out zdo)) return true;
             ZDOID uid = zdo.m_uid;
             float now = Time.time;
+
+            float next;
+            bool hasNext = NextSync.TryGetValue(uid, out next);
+            // La vitesse n'a d'effet sur la réplication qu'à la prochaine échéance.
+            // L'échantillon suit donc la même cadence que l'envoi (6 Hz près, 0.5 Hz loin).
+            if (hasNext && now < next) return false;
 
             // prune légère : évite la croissance infinie du dictionnaire
             if (_pruneTimer < now)
@@ -9154,16 +9856,10 @@ namespace NorsemanNpcRp
 
             if (!moving && !wasMoving)
             {
-                float nextIdle;
-                NextSync.TryGetValue(uid, out nextIdle);
-                if (now < nextIdle) return false;   // immobile : rien à pousser
                 NextSync[uid] = now + 2f;           // 1 rafraîchissement / 2 s à l'arrêt
                 return true;
             }
 
-            float next;
-            NextSync.TryGetValue(uid, out next);
-            if (now < next) return false;           // skip ce frame -> ZDO non salie
             NextSync[uid] = now + IntervalFor(__instance.transform.position);
             return true;                            // OwnerSync original : SetPosition + Set("vel")
         }
@@ -9184,9 +9880,8 @@ namespace NorsemanNpcRp
         {
             ZNetView nview = ___m_nview;
             if (nview == null || !nview.IsValid() || !nview.IsOwner()) return true;
-            if (!RpNetKeys.IsRpNpc(nview)) return true;
-
-            ZDO zdo = nview.GetZDO();
+            ZDO zdo;
+            if (!RpNetKeys.TryGetRpZdo(nview, out zdo)) return true;
             ZDOID uid = zdo.m_uid;
             float now = Time.time;
             Vector3 vel = __instance.GetVelocity();
@@ -9197,7 +9892,7 @@ namespace NorsemanNpcRp
             // on écrit si : vitesse a beaucoup changé (>0.3 m/s), ou timer 1 s
             float next;
             Next.TryGetValue(uid, out next);
-            bool bigChange = !haveLast || (vel - last).magnitude > 0.3f;
+            bool bigChange = !haveLast || (vel - last).sqrMagnitude > 0.09f;
             if (!bigChange && now < next) return false;
 
             Next[uid] = now + 1f;
@@ -9237,16 +9932,152 @@ namespace NorsemanNpcRp
     }
 
     // ---------------------------------------------------------------
-    // 4) CPU hôte + réseau : LivingNorsemen.CheckGuardThreats fait un
-    //    FindObjectsByType<Character> (scan de scène) par garde toutes
-    //    les 0.5 s. On mutualise : 1 scan max par seconde pour TOUS
-    //    les gardes.
-    //    -> patché par reflection (TypeByName) pour ne pas créer de
-    //    dépendance de compilation dure sur LivingNorsemen.dll.
+    // 3b) Optional AI level-of-detail for RP Vikings. The normal AI stays at
+    //     20 Hz while alerted, attacking, or following. Idle RP Vikings run at
+    //     10 Hz near players and 5 Hz farther away; their elapsed dt is carried
+    //     into the next update so AI timers keep advancing in world time.
     // ---------------------------------------------------------------
-    internal static class GuardThreatSharedScan
+    internal static class RpAiUpdateThrottle
     {
-        private static float _lastScan;
+        private const float VanillaInterval = 0.05f;
+        private const float NearIdleInterval = 0.10f;
+        private const float FarIdleInterval = 0.20f;
+        private const float NearRange = 35f;
+
+        private struct AiSchedule
+        {
+            internal bool isGuard;
+            internal float lastUpdate;
+            internal float nextUpdate;
+        }
+
+        private static readonly Dictionary<ZDOID, AiSchedule> Schedules =
+            new Dictionary<ZDOID, AiSchedule>();
+        private static float _nextPrune;
+
+        internal static void Apply(Harmony harmony)
+        {
+            MethodInfo updateAi = AccessTools.Method(typeof(VikingAI), "UpdateAI", new[] { typeof(float) });
+            if (updateAi == null)
+            {
+                ZLog.LogWarning("[RpAiThrottle] VikingAI.UpdateAI(float) introuvable; cadence IA normale conservée.");
+                return;
+            }
+
+            harmony.Patch(updateAi,
+                prefix: new HarmonyMethod(typeof(RpAiUpdateThrottle), nameof(Prefix)));
+            ZLog.Log("[RpAiThrottle] Gardes RP à 20 Hz; IA RP inactive à 10 Hz près des joueurs et 5 Hz au loin; combat/suivi à 20 Hz.");
+        }
+
+        private static bool Prefix(VikingAI __instance, ZNetView ___m_nview, ref float dt, ref bool __result)
+        {
+            ZNetView nview = ___m_nview;
+            if (__instance == null || nview == null || !nview.IsValid() || !nview.IsOwner()) return true;
+
+            ZDO zdo;
+            if (!RpNetKeys.TryGetRpZdo(nview, out zdo)) return true;
+
+            float now = Time.fixedTime;
+            ZDOID id = zdo.m_uid;
+            AiSchedule schedule;
+            bool hasSchedule = Schedules.TryGetValue(id, out schedule);
+
+            // Les gardes patrouilleurs restent à la cadence native : leur ronde
+            // et leurs changements de cible deviennent saccadés avec le LOD idle.
+            if (hasSchedule && schedule.isGuard)
+            {
+                Prune(now);
+                return true;
+            }
+            if (!hasSchedule && RpNetKeys.IsGuardNpc(zdo))
+            {
+                Schedules[id] = new AiSchedule { isGuard = true, lastUpdate = now, nextUpdate = now + VanillaInterval };
+                Prune(now);
+                return true;
+            }
+
+            // Garde la réactivité d'origine pour les situations de jeu sensibles.
+            Viking viking = __instance.m_viking;
+            bool urgent = __instance.IsAlerted() ||
+                          (viking != null && (viking.IsFollowing() || viking.InAttack()));
+            if (urgent)
+            {
+                if (hasSchedule)
+                {
+                    dt = Mathf.Clamp(now - schedule.lastUpdate, VanillaInterval, FarIdleInterval);
+                    schedule.lastUpdate = now;
+                    schedule.nextUpdate = now + VanillaInterval;
+                    Schedules[id] = schedule;
+                }
+                else
+                {
+                    Schedules[id] = new AiSchedule { lastUpdate = now, nextUpdate = now + VanillaInterval };
+                }
+                return true;
+            }
+
+            if (hasSchedule && now < schedule.nextUpdate)
+            {
+                __result = true;
+                return false;
+            }
+
+            float interval = RpNetKeys.NearestPlayerDistanceSquared(__instance.transform.position) < NearRange * NearRange
+                ? NearIdleInterval
+                : FarIdleInterval;
+
+            if (!hasSchedule)
+            {
+                // Une phase différente par Viking évite les rafales quand une zone charge.
+                float phase = UnityEngine.Random.Range(0f, interval);
+                schedule = new AiSchedule { lastUpdate = now, nextUpdate = now + phase };
+                Schedules[id] = schedule;
+                if (now < schedule.nextUpdate)
+                {
+                    __result = true;
+                    return false;
+                }
+                schedule.lastUpdate = now;
+                schedule.nextUpdate = now + interval;
+                Schedules[id] = schedule;
+            }
+            else
+            {
+                dt = Mathf.Clamp(now - schedule.lastUpdate, VanillaInterval, interval);
+                schedule.lastUpdate = now;
+                schedule.nextUpdate = now + interval;
+                Schedules[id] = schedule;
+            }
+
+            Prune(now);
+            return true;
+        }
+
+        private static void Prune(float now)
+        {
+            if (now < _nextPrune) return;
+            _nextPrune = now + 60f;
+            if (ZDOMan.instance == null || Schedules.Count == 0) return;
+
+            List<ZDOID> dead = null;
+            foreach (KeyValuePair<ZDOID, AiSchedule> entry in Schedules)
+                if (ZDOMan.instance.GetZDO(entry.Key) == null)
+                    (dead ?? (dead = new List<ZDOID>())).Add(entry.Key);
+            if (dead == null) return;
+            for (int i = 0; i < dead.Count; i++) Schedules.Remove(dead[i]);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // 4) Répartit dans le temps le premier scan de menace de chaque garde.
+    //    Chaque instance garde ensuite son minuteur natif : le préfixer
+    //    globalement empêchait les minuteurs des gardes ignorés d'avancer.
+    //    -> patché par reflection pour ne pas dépendre de LivingNorsemen.dll.
+    // ---------------------------------------------------------------
+    internal static class GuardThreatScanStagger
+    {
+        private static FieldInfo _scanTimerField;
+        private static float _scanInterval = 2f;
 
         public static void Apply(Harmony harmony)
         {
@@ -9255,31 +10086,53 @@ namespace NorsemanNpcRp
                 System.Type t = AccessTools.TypeByName("LivingNorsemen.LivingNorseman");
                 if (t == null)
                 {
-                    ZLog.LogWarning("[RpNetThrottle] LivingNorsemen.LivingNorseman introuvable : scan gardes non mutualisé.");
+                    ZLog.LogWarning("[RpNetThrottle] LivingNorsemen.LivingNorseman introuvable : scans des gardes inchangés.");
                     return;
                 }
-                // la build installée peut ne pas avoir CheckGuardThreats (fork) :
-                // ne JAMAIS appeler harmony.Patch avec une méthode null
-                MethodInfo m = AccessTools.Method(t, "CheckGuardThreats");
-                if (m == null)
+                MethodInfo awake = AccessTools.Method(t, "Awake");
+                FieldInfo scanTimer = AccessTools.Field(t, "guardThreatScanTimer");
+                if (awake == null || scanTimer == null || scanTimer.FieldType != typeof(float) || scanTimer.IsStatic)
                 {
-                    ZLog.LogWarning("[RpNetThrottle] LivingNorseman.CheckGuardThreats absent de cette build : scan gardes non mutualisé.");
+                    ZLog.LogWarning("[RpNetThrottle] Awake ou guardThreatScanTimer absent de cette build : décalage des scans de garde désactivé.");
                     return;
                 }
-                harmony.Patch(m,
-                    prefix: new HarmonyMethod(AccessTools.Method(typeof(GuardThreatSharedScan), nameof(Prefix))));
+
+                _scanTimerField = scanTimer;
+                FieldInfo interval = AccessTools.Field(t, "GuardThreatScanInterval");
+                if (interval != null && interval.IsLiteral)
+                {
+                    try
+                    {
+                        float configuredInterval = Convert.ToSingle(interval.GetRawConstantValue());
+                        if (configuredInterval > 0.1f && !float.IsNaN(configuredInterval) && !float.IsInfinity(configuredInterval))
+                            _scanInterval = configuredInterval;
+                    }
+                    catch { }
+                }
+
+                harmony.Patch(awake,
+                    postfix: new HarmonyMethod(AccessTools.Method(typeof(GuardThreatScanStagger), nameof(AwakePostfix))));
+                ZLog.Log("[RpNetThrottle] Scans de menace des gardes décalés individuellement; cadence native conservée.");
             }
             catch (Exception ex)
             {
-                ZLog.LogWarning($"[RpNetThrottle] scan gardes non mutualisé: {ex.Message}");
+                ZLog.LogWarning($"[RpNetThrottle] décalage des scans de garde désactivé: {ex.Message}");
             }
         }
 
-        private static bool Prefix()
+        private static void AwakePostfix(object __instance)
         {
-            if (Time.time - _lastScan < 1f) return false;   // skip ce garde
-            _lastScan = Time.time;
-            return true;                                    // 1 scan/s partagé
+            FieldInfo scanTimer = _scanTimerField;
+            if (__instance == null || scanTimer == null) return;
+            try
+            {
+                scanTimer.SetValue(__instance, UnityEngine.Random.Range(0f, _scanInterval));
+            }
+            catch (Exception ex)
+            {
+                _scanTimerField = null;
+                ZLog.LogWarning($"[RpNetThrottle] décalage des scans de garde désactivé après erreur: {ex.Message}");
+            }
         }
     }
 
@@ -9306,6 +10159,95 @@ namespace NorsemanNpcRp
     }
 
     // ---------------------------------------------------------------
+    // Instrumentation opt-in : temps CPU des deux boucles d'IA principales.
+    // La mesure n'appelle Stopwatch que lorsque rp_perf est actif.
+    // ---------------------------------------------------------------
+    internal static class RpPerfStats
+    {
+        internal static bool Enabled;
+        private static float _nextReport;
+        private static long _livingCalls, _livingTicks, _livingMax;
+        private static long _aiCalls, _aiTicks, _aiMax;
+
+        internal static void Apply(Harmony harmony)
+        {
+            try
+            {
+                MethodInfo aiUpdate = AccessTools.Method(typeof(VikingAI), "UpdateAI", new[] { typeof(float) });
+                if (aiUpdate != null)
+                    harmony.Patch(aiUpdate,
+                        prefix: new HarmonyMethod(AccessTools.Method(typeof(RpPerfStats), nameof(AiPrefix))),
+                        postfix: new HarmonyMethod(AccessTools.Method(typeof(RpPerfStats), nameof(AiPostfix))));
+            }
+            catch (Exception ex) { ZLog.LogWarning("[rp_perf] VikingAI.UpdateAI patch unavailable: " + ex.Message); }
+
+            try
+            {
+                System.Type livingType = AccessTools.TypeByName("LivingNorsemen.LivingNorseman");
+                MethodInfo livingUpdate = livingType != null ? AccessTools.Method(livingType, "Update") : null;
+                if (livingUpdate != null)
+                    harmony.Patch(livingUpdate,
+                        prefix: new HarmonyMethod(AccessTools.Method(typeof(RpPerfStats), nameof(LivingPrefix))),
+                        postfix: new HarmonyMethod(AccessTools.Method(typeof(RpPerfStats), nameof(LivingPostfix))));
+            }
+            catch (Exception ex) { ZLog.LogWarning("[rp_perf] LivingNorseman.Update patch unavailable: " + ex.Message); }
+        }
+
+        internal static void SetEnabled(bool enabled)
+        {
+            Enabled = enabled;
+            _livingCalls = _livingTicks = _livingMax = 0L;
+            _aiCalls = _aiTicks = _aiMax = 0L;
+            _nextReport = Time.time + 5f;
+        }
+
+        private static void LivingPrefix(out long __state)
+        {
+            __state = Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+        }
+
+        private static void LivingPostfix(long __state)
+        {
+            Record(__state, ref _livingCalls, ref _livingTicks, ref _livingMax);
+        }
+
+        private static void AiPrefix(out long __state)
+        {
+            __state = Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+        }
+
+        private static void AiPostfix(long __state)
+        {
+            Record(__state, ref _aiCalls, ref _aiTicks, ref _aiMax);
+        }
+
+        private static void Record(long start, ref long calls, ref long ticks, ref long max)
+        {
+            if (start == 0L) return;
+            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            calls++;
+            ticks += elapsed;
+            if (elapsed > max) max = elapsed;
+        }
+
+        internal static void Report()
+        {
+            if (!Enabled || Time.time < _nextReport) return;
+            _nextReport = Time.time + 5f;
+            double frequency = System.Diagnostics.Stopwatch.Frequency;
+            double livingMsPerSecond = _livingTicks * 1000.0 / frequency / 5.0;
+            double livingMaxMs = _livingMax * 1000.0 / frequency;
+            double aiMsPerSecond = _aiTicks * 1000.0 / frequency / 5.0;
+            double aiMaxMs = _aiMax * 1000.0 / frequency;
+            string line = $"[rp_perf] LivingNorseman.Update: {_livingCalls / 5f:0.0} appels/s, {livingMsPerSecond:0.00} ms CPU/s, max {livingMaxMs:0.00} ms; " +
+                          $"VikingAI.UpdateAI: {_aiCalls / 5f:0.0} appels/s, {aiMsPerSecond:0.00} ms CPU/s, max {aiMaxMs:0.00} ms";
+            if (Console.instance != null) Console.instance.Print(line);
+            else ZLog.Log(line);
+            _livingCalls = _livingTicks = _livingMax = 0L;
+            _aiCalls = _aiTicks = _aiMax = 0L;
+        }
+    }
+
     // Instrumentation : compte ce qui est réellement envoyé par peer.
     // Active via la commande "rp_netstats on" (voir RegisterCommands).
     // ---------------------------------------------------------------
